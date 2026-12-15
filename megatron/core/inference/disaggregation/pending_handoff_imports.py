@@ -128,4 +128,6 @@ class PendingKvImport:
     local_error: Exception | None = None  # Exact local error, if this rank failed.
     destinations_safe: bool = True  # Whether allocated blocks may return to the pool.
     terminal_state_reported: bool = False  # Avoid repeat reports and premature block reuse.
+    reported_failed: bool | None = None  # Last reported failure flag, or None before reporting.
+    reported_source_safe: bool | None = None  # Last reported safety, or None before reporting.
     cancel_requested: bool = False

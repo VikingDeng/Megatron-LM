@@ -52,6 +52,13 @@ from megatron.core.inference.inference_request import (
 )
 from megatron.core.utils import get_pg_rank, get_pg_size
 
+try:
+    import zmq
+except ImportError:
+    _ZMQ_AGAIN = ()
+else:
+    _ZMQ_AGAIN = (zmq.Again,)
+
 if TYPE_CHECKING:
     from megatron.core.inference.engines.dynamic_engine import RequestEntry
     from megatron.core.inference.inference_request import DynamicInferenceRequest
@@ -134,13 +141,17 @@ class InferenceStateHandoffMixin:
         self._ssm_transfer_agents = {}
         self._pp_ssm_peer_metas = None  # Each PP stage's TP SSM descriptors.
         self._deferred_kv_handoffs = deque()
+        self._aborted_deferred_kv_handoffs: dict[int, DeferredKvHandoff] = {}
         self._pending_kv_imports = deque()
         self._quarantined_kv_imports: list[PendingKvImport] = []
+        self._retained_failed_kv_imports: dict[int, PendingKvImport] = {}
         self._pending_handoff_hash_owners: dict[int, int] = {}
         self._handoff_completion_tracker: HandoffCompletionTracker | None = None
         # Request ID -> (failed, all model-parallel ranks are source-safe).
         self._handoff_completion_notifications: dict[int, tuple[bool, bool]] = {}
         self._failed_handoff_requests: set[int] = set()
+        self._pending_coordinator_notifications: deque[tuple[str, tuple, dict]] = deque()
+        self._pending_deferred_reports: dict[int, bool] = {}
         self._pending_kv_pushes: list = []
         self._deferred_handoff_releases: set[int] = set()
         self._kv_transfer_role: str | None = None
@@ -168,6 +179,13 @@ class InferenceStateHandoffMixin:
         )
         self.zmq_sockets.extend(self._handoff_completion_tracker.sockets)
 
+    def _has_mp_completion_tracker(self) -> bool:
+        """Whether transfer completion is aggregated across multiple ranks."""
+        return (
+            self._handoff_completion_tracker is not None
+            and self._handoff_completion_tracker.world_size > 1
+        )
+
     def _drain_handoff_completion_notifications(self) -> list[tuple[int, bool, bool]]:
         """Collect decisions that the existing MP schedule broadcast must distribute.
 
@@ -178,8 +196,50 @@ class InferenceStateHandoffMixin:
             return []
         return self._handoff_completion_tracker.drain_completed()
 
+    def _flush_deferred_reports(self) -> None:
+        """Retry source-safe reports for deferred and settled handoffs."""
+        if not self._has_mp_completion_tracker():
+            self._pending_deferred_reports.clear()
+            return
+        for request_id, failed in list(self._pending_deferred_reports.items()):
+            try:
+                self._handoff_completion_tracker.report(request_id, failed, True)
+            except _ZMQ_AGAIN:
+                logging.warning(
+                    "Deferred KV handoff report backpressure for request_id=%d; will retry",
+                    request_id,
+                )
+                continue
+            self._pending_deferred_reports.pop(request_id, None)
+
+    def _enqueue_coordinator_notification(
+        self, method_name: str, *args, flush: bool = True, **kwargs
+    ) -> None:
+        """Queue a send independently of local MP storage ownership."""
+        self._pending_coordinator_notifications.append((method_name, args, kwargs))
+        if flush:
+            self._flush_coordinator_notifications()
+
+    def _flush_coordinator_notifications(self) -> None:
+        """Send in order so a safety update cannot overtake a failed request."""
+        while self._pending_coordinator_notifications:
+            method_name, args, kwargs = self._pending_coordinator_notifications[0]
+            try:
+                getattr(self, method_name)(*args, **kwargs)
+            except _ZMQ_AGAIN:
+                logging.warning("Retrying %s on next poll for request_id=%d", method_name, args[0])
+                break
+            self._pending_coordinator_notifications.popleft()
+
+    def _enqueue_handoff_retirement(self, request_id: int, *, flush: bool) -> None:
+        """Release source storage before acknowledging a settled failure."""
+        self._enqueue_coordinator_notification("_notify_kv_read_done", request_id, flush=False)
+        self._enqueue_coordinator_notification(
+            "_notify_request_aborted", request_id, source_safe=True, flush=flush
+        )
+
     def _record_handoff_completion_notification(
-        self, request_id: int, failed: bool, source_safe: bool
+        self, request_id: int, failed: bool, source_safe: bool, *, flush_notifications: bool = True
     ) -> None:
         """Record the coordinator's shared admission decision on every MP rank.
 
@@ -187,14 +247,37 @@ class InferenceStateHandoffMixin:
         """
 
         if request_id in self._failed_handoff_requests:
-            if failed and source_safe:
+            if source_safe:
+                if any(
+                    pending.request_id == request_id for pending in self._quarantined_kv_imports
+                ):
+                    return
                 self._failed_handoff_requests.remove(request_id)
-                self._notify_kv_read_done(request_id)
-                self._notify_request_aborted(request_id, source_safe=True)
+                retained = self._retained_failed_kv_imports.pop(request_id, None)
+                if retained is not None:
+                    self._release_pending_kv_import(retained)
+                deferred = self._aborted_deferred_kv_handoffs.pop(request_id, None)
+                if deferred is not None and not deferred.future.done():
+                    deferred.future.cancel()
+                self._enqueue_handoff_retirement(request_id, flush=flush_notifications)
             return
-        if not failed and source_safe:
-            self._notify_kv_read_done(request_id)
+        # Deferred ranks must enter the same admission step as peers already pulling.
+        if request_id in self._aborted_deferred_kv_handoffs:
+            if failed or source_safe:
+                self._handoff_completion_notifications[request_id] = (failed, source_safe)
+            return
+        if failed and any(item.request_id == request_id for item in self._deferred_kv_handoffs):
+            self._handoff_completion_notifications[request_id] = (failed, source_safe)
+            if not source_safe and self._has_mp_completion_tracker():
+                self._pending_deferred_reports.setdefault(request_id, True)
+                if flush_notifications:
+                    self._flush_deferred_reports()
+            return
         self._handoff_completion_notifications[request_id] = (failed, source_safe)
+        if not failed and source_safe:
+            self._enqueue_coordinator_notification(
+                "_notify_kv_read_done", request_id, flush=flush_notifications
+            )
 
     @property
     def pending_kv_import_count(self) -> int:
@@ -203,7 +286,21 @@ class InferenceStateHandoffMixin:
         Side: decode engine; pull and push transport paths.
         """
 
-        return len(self._deferred_kv_handoffs) + len(self._pending_kv_imports)
+        untracked_quarantined = sum(
+            pending.request_id not in self._failed_handoff_requests
+            for pending in self._quarantined_kv_imports
+        )
+        untracked_aborted = sum(
+            request_id not in self._failed_handoff_requests
+            for request_id in self._aborted_deferred_kv_handoffs
+        )
+        return (
+            len(self._deferred_kv_handoffs)
+            + len(self._pending_kv_imports)
+            + untracked_aborted
+            + len(self._failed_handoff_requests)
+            + untracked_quarantined
+        )
 
     @property
     def has_admittable_kv_import(self) -> bool:
@@ -219,6 +316,13 @@ class InferenceStateHandoffMixin:
                 or pending.cancel_requested
                 or can_admit_prefilled_decode(self.context, len(pending.resume_tokens))
             ):
+                return True
+        for request_id in self._aborted_deferred_kv_handoffs:
+            if request_id in self._handoff_completion_notifications:
+                return True
+        for deferred in self._deferred_kv_handoffs:
+            decision = self._handoff_completion_notifications.get(deferred.request_id)
+            if decision is not None and decision[0]:
                 return True
         return False
 
@@ -238,7 +342,7 @@ class InferenceStateHandoffMixin:
         return sum(len(blocks) for blocks in self._pinned_handoff_blocks.values())
 
     def _reset_pending_kv_imports(self) -> None:
-        """Drain and release pending handoff transfers before an engine reset."""
+        """Drain prefill pushes and single-rank imports, requiring MP imports to be idle."""
 
         unsafe_pushes = []
         for request_id, handles in self._pending_kv_pushes:
@@ -249,30 +353,78 @@ class InferenceStateHandoffMixin:
             self._deferred_handoff_releases.discard(request_id)
             self.release_handoff_blocks(request_id)
 
-        while self._deferred_kv_handoffs:
-            handoff = self._deferred_kv_handoffs.popleft()
-            if not handoff.future.done():
-                handoff.future.cancel()
+        if self._has_mp_completion_tracker():
+            self._flush_coordinator_notifications()
+            # Only normal polling and admission can retire imports in lockstep across ranks.
+            has_unsafe_import = any(
+                not (
+                    self._pending_destinations_safe(pending)
+                    and all(
+                        handle.storage_safe for handle in self._pending_transfer_handles(pending)
+                    )
+                )
+                for pending in (*self._pending_kv_imports, *self._quarantined_kv_imports)
+            )
+            if unsafe_pushes or has_unsafe_import:
+                raise RuntimeError(
+                    "Cannot reset while KV handoff transfers may still access cache storage"
+                )
+            if self._pinned_handoff_blocks or self._pinned_handoff_ssm_slots:
+                raise RuntimeError(
+                    "Cannot reset while handoff state remains pinned; wait for RELEASE_KV"
+                )
+            if (
+                self._deferred_kv_handoffs
+                or self._pending_kv_imports
+                or self._quarantined_kv_imports
+                or self._aborted_deferred_kv_handoffs
+                or self._failed_handoff_requests
+                or self._pending_coordinator_notifications
+                or self._retained_failed_kv_imports
+                or self._pending_deferred_reports
+            ):
+                raise RuntimeError(
+                    "Cannot reset while model-parallel KV handoffs remain active; "
+                    "drain or cancel them first"
+                )
+            self._handoff_completion_notifications.clear()
+            self._pending_handoff_hash_owners.clear()
+            return
+
         unsafe = deque()
         while self._pending_kv_imports:
             pending = self._pending_kv_imports.popleft()
-            safe_to_release = self._wait_for_pending_storage(pending)
-            if safe_to_release:
-                self._release_pending_kv_import(pending)
-                if not pending.future.done():
-                    pending.future.cancel()
-            else:
+            if not self._wait_for_pending_storage(pending):
                 unsafe.append(pending)
-        self._pending_kv_imports = unsafe
-        quarantined = []
-        for pending in self._quarantined_kv_imports:
-            safe_to_release = self._wait_for_pending_storage(pending)
-            if safe_to_release:
-                self._release_pending_kv_import(pending)
+                continue
+            self._handoff_completion_notifications.pop(pending.request_id, None)
+            self._release_pending_kv_import(pending)
+            if not pending.future.done():
+                pending.future.cancel()
+            if pending.request_id in self._failed_handoff_requests:
+                self._failed_handoff_requests.remove(pending.request_id)
+                self._enqueue_handoff_retirement(pending.request_id, flush=False)
+            elif pending.cancel_requested:
+                self._enqueue_coordinator_notification(
+                    "_notify_request_aborted", pending.request_id, source_safe=True, flush=False
+                )
             else:
-                quarantined.append(pending)
-        self._quarantined_kv_imports = quarantined
-        if unsafe_pushes or unsafe or quarantined:
+                exc = pending.local_error or RuntimeError("KV handoff cancelled by engine reset")
+                self._enqueue_coordinator_notification(
+                    "_notify_request_error", pending.request_id, exc, source_safe=True, flush=False
+                )
+        self._pending_kv_imports = unsafe
+
+        for pending in list(self._quarantined_kv_imports):
+            if not self._wait_for_pending_storage(pending):
+                continue
+            self._quarantined_kv_imports.remove(pending)
+            self._failed_handoff_requests.discard(pending.request_id)
+            self._release_pending_kv_import(pending)
+            self._enqueue_handoff_retirement(pending.request_id, flush=False)
+
+        self._flush_coordinator_notifications()
+        if unsafe_pushes or unsafe or self._quarantined_kv_imports:
             raise RuntimeError(
                 "Cannot reset while KV handoff transfers may still access cache storage"
             )
@@ -280,8 +432,26 @@ class InferenceStateHandoffMixin:
             raise RuntimeError(
                 "Cannot reset while handoff state remains pinned; wait for RELEASE_KV"
             )
+        while self._deferred_kv_handoffs:
+            handoff = self._deferred_kv_handoffs.popleft()
+            if not handoff.future.done():
+                handoff.future.cancel()
+            self._enqueue_coordinator_notification(
+                "_notify_request_error",
+                handoff.request_id,
+                RuntimeError("KV handoff cancelled by engine reset"),
+                source_safe=True,
+                flush=False,
+            )
+        self._flush_coordinator_notifications()
+        if self._pending_coordinator_notifications:
+            raise RuntimeError("Cannot reset while KV handoff notifications remain pending")
+        for pending in self._retained_failed_kv_imports.values():
+            self._release_pending_kv_import(pending)
+        self._retained_failed_kv_imports.clear()
         self._handoff_completion_notifications.clear()
         self._failed_handoff_requests.clear()
+        self._pending_deferred_reports.clear()
         self._pending_handoff_hash_owners.clear()
 
     def _pending_prefill_block_hashes(self) -> set[int]:
@@ -1290,6 +1460,8 @@ class InferenceStateHandoffMixin:
         started_count = 0
         while self._deferred_kv_handoffs:
             handoff = self._deferred_kv_handoffs[0]
+            if handoff.request_id in self._handoff_completion_notifications:
+                break
             started = self._try_start_kv_handoff_import(handoff)
             if not started:
                 break
@@ -1302,29 +1474,47 @@ class InferenceStateHandoffMixin:
             )
         return started_count
 
-    def abort_kv_handoff(self, request_id: int) -> bool:
+    def abort_kv_handoff(self, request_id: int, *, flush_notifications: bool = True) -> bool:
         """Cancel a deferred or transferring decode handoff."""
 
-        remaining = deque()
-        deferred = None
-        while self._deferred_kv_handoffs:
-            handoff = self._deferred_kv_handoffs.popleft()
-            if handoff.request_id == request_id:
-                deferred = handoff
+        if request_id in self._aborted_deferred_kv_handoffs:
+            if flush_notifications:
+                self._flush_deferred_reports()
+            return True
+        for index, deferred in enumerate(self._deferred_kv_handoffs):
+            if deferred.request_id != request_id:
+                continue
+            if request_id in self._handoff_completion_notifications:
+                # Peer failure already owns this rank's report and lockstep admission.
+                return True
+            has_tracker = self._has_mp_completion_tracker()
+            if not has_tracker and get_pg_size(self.pg_collection.mp) != 1:
+                raise RuntimeError(
+                    "Model-parallel KV handoff requires coordinator completion tracking"
+                )
+            del self._deferred_kv_handoffs[index]
+            if has_tracker:
+                self._aborted_deferred_kv_handoffs[request_id] = deferred
+                # A peer may already be pulling from the source this rank never read.
+                self._pending_deferred_reports.setdefault(request_id, False)
+                if flush_notifications:
+                    self._flush_deferred_reports()
             else:
-                remaining.append(handoff)
-        self._deferred_kv_handoffs = remaining
-        if deferred is not None:
-            if not deferred.future.done():
-                deferred.future.cancel()
-            self._notify_request_aborted(request_id, source_safe=True)
+                if not deferred.future.done():
+                    deferred.future.cancel()
+                self._enqueue_coordinator_notification(
+                    "_notify_request_aborted",
+                    request_id,
+                    source_safe=True,
+                    flush=flush_notifications,
+                )
             return True
 
         for pending in self._pending_kv_imports:
             if pending.request_id == request_id:
                 pending.cancel_requested = True
                 return True
-        return False
+        return request_id in self._failed_handoff_requests
 
     @staticmethod
     def _pending_transfer_handles(pending: PendingKvImport) -> list:
@@ -1566,18 +1756,33 @@ class InferenceStateHandoffMixin:
             source_safe = self._pending_destinations_safe(pending) and all(
                 handle.storage_safe for handle in self._pending_transfer_handles(pending)
             )
-            if (
-                self._handoff_completion_tracker is None
-                or self._handoff_completion_tracker.world_size == 1
-            ):
+            if not self._has_mp_completion_tracker():
                 if get_pg_size(self.pg_collection.mp) != 1:
                     raise RuntimeError(
                         "Model-parallel KV handoff requires coordinator completion tracking"
                     )
                 self._record_handoff_completion_notification(request_id, failed, source_safe)
             else:
-                self._handoff_completion_tracker.report(request_id, failed, source_safe)
+                try:
+                    self._handoff_completion_tracker.report(request_id, failed, source_safe)
+                except _ZMQ_AGAIN:
+                    logging.warning(
+                        "KV handoff report backpressure for request_id=%d; will retry", request_id
+                    )
+                    continue
             pending.terminal_state_reported = True
+            pending.reported_failed = failed
+            pending.reported_source_safe = source_safe
+
+    def _report_safe_kv_import(self, pending: PendingKvImport, *, flush: bool = True) -> None:
+        """Preserve the rank's result on safety upgrades and fail unreported discards."""
+        failed_report = pending.reported_failed if pending.reported_failed is not None else True
+        self._pending_deferred_reports.setdefault(pending.request_id, failed_report)
+        pending.terminal_state_reported = True
+        pending.reported_failed = failed_report
+        pending.reported_source_safe = True
+        if flush:
+            self._flush_deferred_reports()
 
     def _poll_pending_kv_imports(self) -> int:
         """Progress imports without mutating the active decode batch.
@@ -1597,11 +1802,15 @@ class InferenceStateHandoffMixin:
         self._release_handoff_hash_reservations(pending.request_id, pending.hashes)
         self._quarantined_kv_imports.append(pending)
 
+    def _retain_failed_kv_import(self, pending: PendingKvImport) -> None:
+        """Hold locally safe failed storage until all MP ranks release in lockstep."""
+        self._release_handoff_hash_reservations(pending.request_id, pending.hashes)
+        self._retained_failed_kv_imports[pending.request_id] = pending
+
     def _poll_quarantined_kv_imports(self) -> None:
         """Reclaim failed imports once their transfer handles become terminal."""
 
-        remaining = []
-        for pending in self._quarantined_kv_imports:
+        for pending in list(self._quarantined_kv_imports):
             handles = self._pending_transfer_handles(pending)
             for handle in handles:
                 try:
@@ -1613,26 +1822,27 @@ class InferenceStateHandoffMixin:
                     logging.exception(
                         "Polling quarantined KV import failed for request_id=%d", pending.request_id
                     )
-            if self._pending_destinations_safe(pending) and all(
-                handle.storage_safe for handle in handles
+            if not (
+                self._pending_destinations_safe(pending)
+                and all(handle.storage_safe for handle in handles)
             ):
+                continue
+            if not self._has_mp_completion_tracker():
+                self._quarantined_kv_imports.remove(pending)
+                self._failed_handoff_requests.discard(pending.request_id)
                 self._release_pending_kv_import(pending)
-                if (
-                    self._handoff_completion_tracker is None
-                    or self._handoff_completion_tracker.world_size == 1
-                ):
-                    if pending.request_id in self._failed_handoff_requests:
-                        self._record_handoff_completion_notification(
-                            pending.request_id, failed=True, source_safe=True
-                        )
-                    else:
-                        self._notify_kv_read_done(pending.request_id)
-                        self._notify_request_aborted(pending.request_id, source_safe=True)
-                else:
-                    self._handoff_completion_tracker.report(pending.request_id, True, True)
+                self._enqueue_handoff_retirement(pending.request_id, flush=False)
+                continue
+            if pending.reported_source_safe is not True:
+                self._report_safe_kv_import(pending, flush=False)
+            self._quarantined_kv_imports.remove(pending)
+            if pending.request_id in self._failed_handoff_requests:
+                self._retain_failed_kv_import(pending)
             else:
-                remaining.append(pending)
-        self._quarantined_kv_imports = remaining
+                self._release_pending_kv_import(pending)
+
+        self._flush_deferred_reports()
+        self._flush_coordinator_notifications()
 
     def _admit_pending_kv_imports(self) -> int:
         """Handle completed imports at an engine scheduling admission point.
@@ -1640,7 +1850,52 @@ class InferenceStateHandoffMixin:
         Side: decode engine; pull and push transport paths.
         """
 
+        for request_id in list(self._aborted_deferred_kv_handoffs):
+            decision = self._handoff_completion_notifications.pop(request_id, None)
+            if decision is None:
+                continue
+            failed, source_safe = decision
+            if source_safe:
+                deferred = self._aborted_deferred_kv_handoffs.pop(request_id)
+                if not deferred.future.done():
+                    deferred.future.cancel()
+                if failed:
+                    self._enqueue_coordinator_notification(
+                        "_notify_kv_read_done", request_id, flush=False
+                    )
+                self._enqueue_coordinator_notification(
+                    "_notify_request_aborted", request_id, source_safe=True, flush=False
+                )
+            else:
+                self._failed_handoff_requests.add(request_id)
+
+        remaining_deferred = deque()
+        while self._deferred_kv_handoffs:
+            deferred = self._deferred_kv_handoffs[0]
+            decision = self._handoff_completion_notifications.get(deferred.request_id)
+            if decision is None or not decision[0]:
+                remaining_deferred.append(self._deferred_kv_handoffs.popleft())
+                continue
+            _, source_safe = decision
+            exc = RuntimeError("KV handoff transfer failed on a model-parallel peer")
+            self._deferred_kv_handoffs.popleft()
+            self._handoff_completion_notifications.pop(deferred.request_id, None)
+            if not deferred.future.done():
+                deferred.future.set_exception(exc)
+            if not source_safe:
+                self._failed_handoff_requests.add(deferred.request_id)
+            self._enqueue_coordinator_notification(
+                "_notify_request_error",
+                deferred.request_id,
+                exc,
+                source_safe=source_safe,
+                flush=False,
+            )
+            logging.error("DISAGG_DECODE_PULL_FAILED request_id=%d", deferred.request_id)
+        self._deferred_kv_handoffs = remaining_deferred
+
         ready = 0
+        queued_report = False
         remaining = deque()
         while self._pending_kv_imports:
             pending = self._pending_kv_imports.popleft()
@@ -1649,45 +1904,79 @@ class InferenceStateHandoffMixin:
                 remaining.append(pending)
                 continue
             failed, source_safe = decision
+            if pending.cancel_requested and not failed:
+                safe_to_release = self._wait_for_transfer_handles(
+                    *self._pending_transfer_handles(pending)
+                )
+                self._handoff_completion_notifications.pop(pending.request_id)
+                if safe_to_release:
+                    self._release_pending_kv_import(pending)
+                else:
+                    self._quarantine_kv_import(pending)
+                if not pending.future.done():
+                    pending.future.cancel()
+                self._enqueue_coordinator_notification(
+                    "_notify_request_aborted",
+                    pending.request_id,
+                    source_safe=safe_to_release,
+                    flush=False,
+                )
+                continue
             try:
                 if failed:
                     raise pending.local_error or RuntimeError(
                         "KV handoff transfer failed on a model-parallel peer"
                     )
-                if pending.cancel_requested:
-                    self._handoff_completion_notifications.pop(pending.request_id)
-                    safe_to_release = self._wait_for_transfer_handles(
-                        *self._pending_transfer_handles(pending)
-                    )
-                    if safe_to_release:
-                        self._release_pending_kv_import(pending)
-                    else:
-                        self._quarantine_kv_import(pending)
-                    if not pending.future.done():
-                        pending.future.cancel()
-                    self._notify_request_aborted(pending.request_id, source_safe=safe_to_release)
-                    continue
                 self._validate_decode_ready_handoff(pending)
                 if not can_admit_prefilled_decode(self.context, len(pending.resume_tokens)):
                     remaining.append(pending)
                     continue
-                self._handoff_completion_notifications.pop(pending.request_id)
                 self._finalize_kv_handoff_import(pending)
+                self._handoff_completion_notifications.pop(pending.request_id)
                 ready += 1
             except Exception as exc:
-                pending.local_error = exc
-                self._handoff_completion_notifications.pop(pending.request_id, None)
                 # A peer can fail before posting its half of a two-sided transfer.
                 # Do not wait on this rank's unmatched operation; quarantine its
                 # destination unless its own handle already reached a terminal state.
-                safe_to_release = (
+                local_safe_to_release = (
                     pending.terminal_state_reported and self._pending_destinations_safe(pending)
                 )
-                safe_to_release = safe_to_release and all(
+                local_safe_to_release = local_safe_to_release and all(
                     handle.storage_safe for handle in self._pending_transfer_handles(pending)
                 )
-                if safe_to_release:
-                    self._release_pending_kv_import(pending)
+                pending.local_error = exc
+                self._handoff_completion_notifications.pop(pending.request_id, None)
+                if (
+                    local_safe_to_release
+                    and failed
+                    and not source_safe
+                    and pending.reported_source_safe is False
+                ):
+                    if self._has_mp_completion_tracker():
+                        self._report_safe_kv_import(pending, flush=False)
+                        queued_report = True
+                    else:
+                        pending.reported_source_safe = True
+                        self._release_pending_kv_import(pending)
+                        if not pending.future.done():
+                            pending.future.set_exception(exc)
+                        self._enqueue_coordinator_notification(
+                            "_notify_request_error",
+                            pending.request_id,
+                            exc,
+                            source_safe=False,
+                            flush=False,
+                        )
+                        self._enqueue_handoff_retirement(pending.request_id, flush=False)
+                        logging.exception(
+                            "DISAGG_DECODE_PULL_FAILED request_id=%d", pending.request_id
+                        )
+                        continue
+                if local_safe_to_release:
+                    if failed and not source_safe:
+                        self._retain_failed_kv_import(pending)
+                    else:
+                        self._release_pending_kv_import(pending)
                 else:
                     self._quarantine_kv_import(pending)
                     logging.error(
@@ -1698,22 +1987,34 @@ class InferenceStateHandoffMixin:
                     pending.future.set_exception(exc)
                 if failed and not source_safe:
                     self._failed_handoff_requests.add(pending.request_id)
-                self._notify_request_error(pending.request_id, exc, source_safe=source_safe)
+                self._enqueue_coordinator_notification(
+                    "_notify_request_error",
+                    pending.request_id,
+                    exc,
+                    source_safe=source_safe,
+                    flush=False,
+                )
                 logging.exception("DISAGG_DECODE_PULL_FAILED request_id=%d", pending.request_id)
-                if failed:
-                    if self._kv_transfer_agent.is_push and not source_safe:
-                        raise RuntimeError(
-                            "NCCL handoff failed while transfer storage may still be in use"
-                        ) from exc
+                if failed and (not self._kv_transfer_agent.is_push or source_safe):
                     continue
                 remaining.extend(self._pending_kv_imports)
                 self._pending_kv_imports = remaining
+                if queued_report:
+                    self._flush_deferred_reports()
+                self._flush_coordinator_notifications()
+                if failed:
+                    raise RuntimeError(
+                        "NCCL handoff failed while transfer storage may still be in use"
+                    ) from exc
                 raise
         self._pending_kv_imports = remaining
         if ready:
             self._loop.call_soon_threadsafe(
                 self._loop.create_task, self._notify_cond_for_new_request()
             )
+        if queued_report:
+            self._flush_deferred_reports()
+        self._flush_coordinator_notifications()
         return ready
 
     def _reserve_ssm_handoff_import(self) -> PendingSSMImport:

@@ -375,7 +375,7 @@ class DynamicInferenceEngine(
         return []
 
     def _record_handoff_completion_notification(
-        self, request_id: int, failed: bool, source_safe: bool
+        self, request_id: int, failed: bool, source_safe: bool, *, flush_notifications: bool = True
     ) -> None:
         """Hook overridden by the KV-handoff engine composition."""
         self._raise_kv_handoff_not_enabled("KV handoff completion notification")
@@ -439,7 +439,7 @@ class DynamicInferenceEngine(
         """Raising stub; the hand-off engine composition overrides it."""
         self._raise_kv_handoff_not_enabled("RELEASE_KV")
 
-    def abort_kv_handoff(self, request_id: int) -> bool:
+    def abort_kv_handoff(self, request_id: int, *, flush_notifications: bool = True) -> bool:
         """Return whether a composed handoff engine consumed the cancellation."""
 
         return False

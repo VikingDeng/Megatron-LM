@@ -47,11 +47,13 @@ from megatron.core.inference.disaggregation.transfer_backends.base import (
     compute_buffer_geometry,
     export_geometry_meta,
 )
+from megatron.core.inference.engines.dynamic.coordinator import CoordinatorMixin
 from megatron.core.inference.engines.dynamic_engine import (
     DynamicInferenceEngine,
     EngineState,
     RequestEntry,
 )
+from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
     DynamicInferenceRequestRecord,
@@ -61,6 +63,7 @@ from megatron.core.inference.inference_request import (
     compute_block_hashes_batched,
 )
 from megatron.core.inference.sampling_params import SamplingParams
+from tests.unit_tests.inference.test_disagg_coordinator_runtime import _runtime
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -167,7 +170,7 @@ class _SchedulerHarness:
             self.waiting_request_ids.popleft()
 
 
-class _HandoffHarness(InferenceStateHandoffMixin, _SchedulerHarness):
+class _HandoffHarness(InferenceStateHandoffMixin, _SchedulerHarness, CoordinatorMixin):
     def __init__(self, loop, *, hybrid=False, available=0, extra_eos_token_id_set=()):
         self._loop = loop
         # Ids a model declares beyond the request's own termination_id, e.g. nanov3p5's
@@ -250,6 +253,7 @@ class _HandoffHarness(InferenceStateHandoffMixin, _SchedulerHarness):
 
     _accept_prefilled_token = DynamicInferenceEngine._accept_prefilled_token
     _complete_without_forward = DynamicInferenceEngine._complete_without_forward
+    _collect_failed_requests = DynamicInferenceEngine._collect_failed_requests
 
     def _terminating_token_ids(self, request):
         termination_id = request.sampling_params.termination_id
@@ -302,6 +306,107 @@ def _completion_tracker(world_size=2):
     tracker._failure_notified = set()
     tracker._socket = None
     return tracker
+
+
+def _handoff_ranks(loop, *, world_size=2, blocks=1, hybrid=False):
+    """Route rank reports to a real coordinator tracker without sockets or collectives."""
+    tracker = _completion_tracker(world_size)
+    tracker.report = mock.Mock(wraps=tracker.report)
+    ranks = []
+    for rank in range(world_size):
+        engine = _HandoffHarness(loop, hybrid=hybrid, available=1)
+        context = engine.context
+        context.paused_request_count = 0
+        context.prefix_cache_lru_clock = 0
+        context.kv_block_allocator = KVBlockAllocator(
+            context,
+            pool_size=blocks + 1,  # Includes the dummy block.
+            paused_limit=0,
+            pc_state=PrefixCacheBlockState(blocks + 1, PrefixCachingEvictionPolicy.LRU),
+            prefix_cache_registry=context.prefix_cache_registry,
+        )
+        engine._notify_request_aborted = mock.Mock()
+        engine._notify_request_error = mock.Mock()
+        engine._notify_kv_read_done = mock.Mock()
+        if rank == 0:
+            engine._handoff_completion_tracker = tracker
+        else:
+            peer = mock.Mock(world_size=world_size)
+            peer.report.side_effect = lambda req, failed, safe, rank=rank: tracker._record(
+                req, rank, failed, safe
+            )
+            engine._handoff_completion_tracker = peer
+        ranks.append(engine)
+    return ranks
+
+
+def _submit_pull(engine, request_id, *, prompt_length=3):
+    meta = _meta(request_id)
+    if not engine.context.is_hybrid_model:
+        del meta["ssm"]
+    return engine.add_request_with_kv_handoff(
+        request_id,
+        [request_id] * prompt_length,
+        SamplingParams(num_tokens_to_generate=2),
+        meta,
+        [100 + request_id],
+    )
+
+
+def _broadcast_completion(ranks, request_id, *, failed, source_safe):
+    decisions = ranks[0]._drain_handoff_completion_notifications()
+    assert decisions == [(request_id, failed, source_safe)]
+    for engine in ranks:
+        engine._record_handoff_completion_notification(*decisions[0])
+
+
+def _assert_handoff_schedule(ranks, admittable):
+    """Check run_engine's scheduling decision on otherwise idle ranks."""
+    assert [engine.has_admittable_kv_import for engine in ranks] == [admittable] * len(ranks)
+    local_schedulable = [
+        DynamicInferenceContext.get_active_request_count(engine.context)
+        + len(engine.waiting_request_ids)
+        + int(engine.has_admittable_kv_import)
+        for engine in ranks
+    ]
+    global_work = max(local_schedulable)
+    assert global_work == int(admittable)
+    assert local_schedulable == [global_work] * len(ranks)
+
+
+def _admit_failed_or_aborted_handoff(ranks, *, admittable):
+    _assert_handoff_schedule(ranks, admittable)
+    for engine in ranks:
+        assert engine._admit_pending_kv_imports() == 0
+    _assert_handoff_schedule(ranks, False)
+
+
+def _setup_handoff_scheduler(coordinator, peer=None):
+    """Run schedule_requests with in-memory socket endpoints for the MP broadcast."""
+    coordinator.is_mp_coordinator = True
+    coordinator.prompt_preparer = None
+    coordinator.socket_for_receiving_requests = mock.Mock()
+    coordinator.socket_for_receiving_requests.recv_multipart.side_effect = zmq.Again
+    coordinator._pending_signals = deque()
+    coordinator.failed_request_ids = []
+    broadcasts = deque()
+    coordinator.model_parallel_publisher_socket = SimpleNamespace(send_multipart=broadcasts.append)
+    if peer is not None:
+        peer.model_parallel_subscriber_socket = SimpleNamespace(recv_multipart=broadcasts.popleft)
+        peer._pending_signals = deque()
+        peer.failed_request_ids = []
+
+
+def _reserve_handoff(coordinator, *request_ids):
+    runtime, sent = _runtime()
+    for request_id in request_ids:
+        assert runtime.scheduler.try_reserve_prefill(b"prefill", request_id, 0)
+        assert runtime.scheduler.try_reserve(b"decode", request_id, 0)
+        runtime.scheduler.assign_engine("decode", request_id, b"decode")
+    coordinator._notify_request_aborted.side_effect = runtime.handle_engine_aborted
+    coordinator._notify_kv_read_done.side_effect = partial(runtime.handle_kv_read_done, b"decode")
+    coordinator._notify_request_error.side_effect = runtime.handle_engine_failure
+    return runtime, sent
 
 
 @pytest.fixture
@@ -1053,6 +1158,7 @@ def test_matching_inflight_prefix_waits_for_hash_owner(handoff_loop):
 
 def test_cancelled_import_releases_only_after_transfer_completion(handoff_loop):
     engine = _HandoffHarness(handoff_loop)
+    engine._kv_transfer_role = "decode"
     engine._notify_request_aborted = mock.Mock()
     future = engine.add_request_with_kv_handoff(
         7, [1, 2, 3, 4], SamplingParams(num_tokens_to_generate=2), {"resume_tokens": [99]}, [100]
@@ -1063,8 +1169,18 @@ def test_cancelled_import_releases_only_after_transfer_completion(handoff_loop):
     assert not future.done()
 
     engine._handoff_completion_notifications[7] = (False, True)
-    engine._admit_pending_kv_imports()
+    with mock.patch.object(engine, "_notify_request_aborted", side_effect=[zmq.Again()]):
+        engine.schedule_waiting_requests()
+    assert not engine._pending_kv_imports and not engine._handoff_completion_notifications
+    assert pending.local_error is None and future.cancelled()
+    assert engine.context.kv_block_allocator.releases == [[10, 11]]
+    assert list(engine._pending_coordinator_notifications) == [
+        ("_notify_request_aborted", (7,), {"source_safe": True})
+    ]
 
+    engine._poll_pending_kv_imports()
+    assert not engine._pending_coordinator_notifications
+    assert engine.context.kv_block_allocator.releases == [[10, 11]]
     assert future.cancelled()
     assert not engine._pending_kv_imports
     engine._notify_request_aborted.assert_called_once_with(7, source_safe=True)
@@ -1188,6 +1304,37 @@ def test_poll_does_not_release_untracked_transfer_destinations(handoff_loop):
 
     assert engine.context.kv_block_allocator.releases == []
     assert engine._quarantined_kv_imports == [pending]
+
+
+def test_premature_source_safe_notification_does_not_acknowledge_unsafe_quarantine(handoff_loop):
+    engine = _HandoffHarness(handoff_loop)
+    engine._notify_kv_read_done = mock.Mock()
+    engine._notify_request_aborted = mock.Mock()
+    allocator = engine.context.kv_block_allocator
+    block_id = int(allocator.allocate_memory_blocks(1)[0])
+    pending = _pending_import(engine, 4, block_id, 104)
+    pending.handle = _PendingHandle()
+    engine._failed_handoff_requests.add(4)
+    engine._quarantine_kv_import(pending)
+
+    engine._record_handoff_completion_notification(4, failed=True, source_safe=True)
+
+    assert 4 in engine._failed_handoff_requests
+    assert engine._quarantined_kv_imports == [pending]
+    assert allocator.releases == []
+    engine._notify_kv_read_done.assert_not_called()
+    engine._notify_request_aborted.assert_not_called()
+
+    pending.handle.storage_safe = True
+    engine._poll_quarantined_kv_imports()
+    engine._poll_quarantined_kv_imports()
+
+    assert not engine._quarantined_kv_imports
+    assert not engine._failed_handoff_requests
+    assert not engine._retained_failed_kv_imports
+    assert allocator.releases == [[block_id]]
+    engine._notify_kv_read_done.assert_called_once_with(4)
+    engine._notify_request_aborted.assert_called_once_with(4, source_safe=True)
 
 
 def test_quarantined_import_survives_backend_poll_error(handoff_loop, caplog):
@@ -1589,6 +1736,1425 @@ def test_handoff_completion_waits_for_all_ranks_but_failure_is_immediate():
     tracker._record(8, rank=1, failed=True, source_safe=True)
     assert tracker.drain_completed() == [(8, True, True)]
     assert 8 not in tracker._reports
+
+
+@pytest.mark.parametrize(
+    "hybrid, blocks, prompt_length", [(False, 1, 3), (True, 1, 3), (True, 2, 4)]
+)
+def test_failed_pull_preserves_mirrored_capacity(handoff_loop, hybrid, blocks, prompt_length):
+    """Neither a terminal failure nor a later local quarantine drain may admit the next pull."""
+    ranks = _handoff_ranks(handoff_loop, hybrid=hybrid, blocks=blocks)
+    for engine in ranks:
+        _submit_pull(engine, 1, prompt_length=prompt_length)
+        if prompt_length == 4:
+            assert engine._pending_prefill_block_hashes()
+            assert engine._pending_kv_imports[0].continuation_blocks
+    reading, failed = [engine._pending_kv_imports[0] for engine in ranks]
+    failed.local_error = RuntimeError("pull failed")
+    for handle in ranks[1]._pending_transfer_handles(failed):
+        handle.storage_safe = True
+    for engine in ranks:
+        engine._poll_pending_kv_imports()
+    _broadcast_completion(ranks, 1, failed=True, source_safe=False)
+
+    for engine, pending in zip(ranks, (reading, failed)):
+        engine._admit_pending_kv_imports()
+        assert isinstance(pending.future.exception(), RuntimeError)
+        assert not engine._pending_prefill_block_hashes()
+        assert engine.context.kv_block_allocator.get_allocatable_count() == 0
+        if hybrid:
+            assert engine.context.mamba_metadata.mamba_state_free_slot_count == 0
+        _submit_pull(engine, 2)
+        _submit_pull(engine, 3)
+        assert [item.request_id for item in engine._deferred_kv_handoffs] == [2, 3]
+        assert engine.abort_kv_handoff(2)
+    assert ranks[0]._quarantined_kv_imports == [reading]
+    assert ranks[1]._retained_failed_kv_imports == {1: failed}
+    _broadcast_completion(ranks, 2, failed=False, source_safe=True)
+    _admit_failed_or_aborted_handoff(ranks, admittable=True)
+
+    # Polling also drains the FIFO, before the coordinator broadcasts the updated safety.
+    for handle in ranks[0]._pending_transfer_handles(reading):
+        handle.storage_safe = True
+    for engine in ranks:
+        engine._poll_pending_kv_imports()
+        assert not engine._quarantined_kv_imports
+        assert 1 in engine._retained_failed_kv_imports
+        assert engine.context.kv_block_allocator.get_allocatable_count() == 0
+        if hybrid:
+            assert not engine.context.mamba_metadata.freed
+        assert not engine._pending_kv_imports
+        assert [call[1] for call in engine._kv_transfer_agent.calls] == [[101]]
+        engine._notify_kv_read_done.assert_not_called()
+    _broadcast_completion(ranks, 1, failed=True, source_safe=True)
+    for engine in ranks:
+        assert not engine._retained_failed_kv_imports
+        assert engine.context.kv_block_allocator.get_allocatable_count() == blocks
+        if hybrid:
+            assert engine.context.mamba_metadata.freed == [20]
+            assert engine.context.mamba_metadata.mamba_state_free_slot_count == 1
+        engine._notify_kv_read_done.assert_called_once_with(1)
+        engine._poll_pending_kv_imports()
+        assert [item.request_id for item in engine._pending_kv_imports] == [3]
+        assert [call[1] for call in engine._kv_transfer_agent.calls] == [[101], [103]]
+    _drain_loop(handoff_loop)
+
+
+@pytest.mark.parametrize("deferred_rank", [0, 1])
+@pytest.mark.parametrize("late_failed", [False, True])
+def test_abort_with_one_deferred_rank(handoff_loop, deferred_rank, late_failed):
+    """The coordinator must keep prefill pinned until the rank still pulling stops reading."""
+    ranks = _handoff_ranks(handoff_loop)
+    deferred, pulling = ranks[deferred_rank], ranks[1 - deferred_rank]
+    allocator = pulling.context.kv_block_allocator
+    deferred.context.kv_block_allocator.allocate_memory_blocks(1)
+    queued = _submit_pull(deferred, 2)
+    active = _submit_pull(pulling, 2)
+    pending = pulling._pending_kv_imports[0]
+
+    runtime, sent = _reserve_handoff(ranks[0], 2)
+    runtime.abort_request(2)
+    for engine in ranks:
+        assert engine.abort_kv_handoff(2)
+        engine._poll_pending_kv_imports()
+        engine._notify_request_aborted.assert_not_called()
+    assert not queued.done() and not active.done()
+    assert not deferred._deferred_kv_handoffs and deferred.pending_kv_import_count == 1
+    deferred._handoff_completion_tracker.report.assert_called_once_with(2, False, True)
+    assert ranks[0]._drain_handoff_completion_notifications() == []
+    assert runtime.scheduler.reserved_engine("prefill", 2) == b"prefill"
+
+    if late_failed:
+        pending.local_error = RuntimeError("late pull failure")
+        pulling._poll_pending_kv_imports()
+        _broadcast_completion(ranks, 2, failed=True, source_safe=False)
+        aborted = deferred._aborted_deferred_kv_handoffs[2]
+        with pytest.raises(RuntimeError, match="model-parallel KV handoffs remain active"):
+            deferred._reset_pending_kv_imports()
+        with pytest.raises(RuntimeError, match="may still access cache storage"):
+            pulling._reset_pending_kv_imports()
+        assert deferred._aborted_deferred_kv_handoffs == {2: aborted}
+        assert list(pulling._pending_kv_imports) == [pending]
+        assert not queued.done() and not active.done()
+        for engine in ranks:
+            assert engine._handoff_completion_notifications == {2: (True, False)}
+            assert not engine._failed_handoff_requests
+            assert engine.pending_kv_import_count == 1
+        deferred._handoff_completion_tracker.report.assert_called_once_with(2, False, True)
+        pulling._handoff_completion_tracker.report.assert_called_once_with(2, True, False)
+        _admit_failed_or_aborted_handoff(ranks, admittable=True)
+        assert [engine.pending_kv_import_count for engine in ranks] == [1, 1]
+        assert active.exception() is pending.local_error
+        assert pulling.abort_kv_handoff(2)
+        assert not queued.done()
+        deferred._notify_request_error.assert_not_called()
+        for engine in ranks:
+            engine._notify_request_aborted.assert_not_called()
+    pending.handle.storage_safe = True
+    pending.handle.poll = mock.Mock(return_value=True)
+    pulling._poll_pending_kv_imports()
+    assert allocator.get_allocatable_count() == 0
+    assert runtime.scheduler.reserved_engine("prefill", 2) == b"prefill"
+    assert not queued.done()
+    _broadcast_completion(ranks, 2, failed=late_failed, source_safe=True)
+    _admit_failed_or_aborted_handoff(ranks, admittable=not late_failed)
+    for engine in ranks:
+        engine._notify_request_aborted.assert_called_once_with(2, source_safe=True)
+        assert engine.pending_kv_import_count == 0
+        assert not engine._aborted_deferred_kv_handoffs
+        assert not engine._failed_handoff_requests
+        assert not engine._handoff_completion_notifications
+    assert queued.cancelled() and not deferred._kv_transfer_agent.calls
+    if not late_failed:
+        assert active.cancelled()
+    assert allocator.get_allocatable_count() == 1
+    assert sent.count((b"prefill", [Headers.RELEASE_KV.value, 2])) == 1
+    assert runtime.scheduler.reserved_engine("prefill", 2) is None
+    assert runtime.scheduler.reserved_engine("decode", 2) is None
+    assert 2 not in runtime.terminating_request_ids
+    for engine in ranks:
+        engine._reset_pending_kv_imports()
+    _drain_loop(handoff_loop)
+
+
+def test_repeated_abort_of_deferred_handoff_reports_once_per_rank(handoff_loop):
+    ranks = _handoff_ranks(handoff_loop)
+    futures = []
+    for engine in ranks:
+        engine.context.kv_block_allocator.allocate_memory_blocks(1)
+        futures.append(_submit_pull(engine, 2))
+        assert engine.abort_kv_handoff(2)
+        assert engine.abort_kv_handoff(2)
+        engine._handoff_completion_tracker.report.assert_called_once_with(2, False, True)
+        engine._notify_request_aborted.assert_not_called()
+        assert engine.pending_kv_import_count == 1
+    assert not any(future.done() for future in futures)
+    _broadcast_completion(ranks, 2, failed=False, source_safe=True)
+    _admit_failed_or_aborted_handoff(ranks, admittable=True)
+    for engine, future in zip(ranks, futures):
+        assert future.cancelled()
+        assert engine.pending_kv_import_count == 0
+        assert not engine._kv_transfer_agent.calls
+        engine._notify_request_aborted.assert_called_once_with(2, source_safe=True)
+
+
+def test_peer_failure_finishes_deferred_handoff(handoff_loop):
+    ranks = _handoff_ranks(handoff_loop)
+    deferred, pulling = ranks
+    allocator = deferred.context.kv_block_allocator
+    held = allocator.allocate_memory_blocks(1)
+    queued = _submit_pull(deferred, 2)
+    active = _submit_pull(pulling, 2)
+    pending = pulling._pending_kv_imports[0]
+    pending.handle.storage_safe = True
+    pending.local_error = RuntimeError("pull failed")
+    pulling._poll_pending_kv_imports()
+    _broadcast_completion(ranks, 2, failed=True, source_safe=False)
+    deferred._handoff_completion_tracker.report.assert_called_once_with(2, True, True)
+    allocator.release_memory_blocks(held)
+    deferred._poll_pending_kv_imports()
+    assert not queued.done() and not deferred._kv_transfer_agent.calls
+    _admit_failed_or_aborted_handoff(ranks, admittable=True)
+
+    assert active.exception() is pending.local_error
+    with pytest.raises(RuntimeError, match="model-parallel peer"):
+        queued.result()
+    assert not deferred._deferred_kv_handoffs and not deferred._kv_transfer_agent.calls
+    deferred._notify_request_error.assert_called_once_with(2, queued.exception(), source_safe=False)
+    deferred._handoff_completion_tracker.report.assert_called_once_with(2, True, True)
+    assert deferred.abort_kv_handoff(2)
+    _broadcast_completion(ranks, 2, failed=True, source_safe=True)
+    _admit_failed_or_aborted_handoff(ranks, admittable=False)
+    for engine in ranks:
+        assert not engine._failed_handoff_requests
+        assert not engine._handoff_completion_notifications
+        engine._notify_kv_read_done.assert_called_once_with(2)
+        engine._notify_request_aborted.assert_called_once_with(2, source_safe=True)
+    assert pulling.context.kv_block_allocator.get_total_used() == 0
+    _drain_loop(handoff_loop)
+
+
+def test_same_batch_peer_failure_and_abort_on_deferred_rank_does_not_conflict(handoff_loop):
+    ranks = _handoff_ranks(handoff_loop)
+    deferred, pulling = ranks
+    runtime, sent = _reserve_handoff(deferred, 2)
+    allocator = deferred.context.kv_block_allocator
+    held = allocator.allocate_memory_blocks(1)
+    queued = _submit_pull(deferred, 2)
+    active = _submit_pull(pulling, 2)
+    pending = pulling._pending_kv_imports[0]
+    pending.handle.storage_safe = True
+    pending.local_error = RuntimeError("pull failed")
+    pulling._poll_pending_kv_imports()
+    pulling._handoff_completion_tracker.report.assert_called_once_with(2, True, True)
+
+    _broadcast_completion(ranks, 2, failed=True, source_safe=False)
+    runtime.abort_request(2)
+    for engine in ranks:
+        assert engine.abort_kv_handoff(2)
+    assert deferred._deferred_kv_handoffs[0].future is queued
+    assert not deferred._aborted_deferred_kv_handoffs
+    _admit_failed_or_aborted_handoff(ranks, admittable=True)
+    deferred._handoff_completion_tracker.report.assert_called_once_with(2, True, True)
+    assert active.exception() is pending.local_error
+    with pytest.raises(RuntimeError, match="model-parallel peer"):
+        queued.result()
+    assert runtime.scheduler.reserved_engine("prefill", 2) == b"prefill"
+
+    allocator.release_memory_blocks(held)
+    _broadcast_completion(ranks, 2, failed=True, source_safe=True)
+    _assert_handoff_schedule(ranks, False)
+    for engine in ranks:
+        assert engine.pending_kv_import_count == 0
+        assert not engine._handoff_completion_notifications
+        assert engine.context.kv_block_allocator.get_total_used() == 0
+    assert sent.count((b"prefill", [Headers.RELEASE_KV.value, 2])) == 1
+    assert runtime.scheduler.reserved_engine("prefill", 2) is None
+    assert 2 not in runtime.terminating_request_ids
+    _drain_loop(handoff_loop)
+
+
+def test_deferred_peer_failure_retries_safety_report(handoff_loop):
+    ranks = _handoff_ranks(handoff_loop)
+    deferred, pulling = ranks
+    deferred.context.kv_block_allocator.allocate_memory_blocks(1)
+    queued = _submit_pull(deferred, 2)
+    active = _submit_pull(pulling, 2)
+    pending = pulling._pending_kv_imports[0]
+    pending.handle.storage_safe = True
+    pending.local_error = RuntimeError("pull failed")
+    pulling._poll_pending_kv_imports()
+
+    tracker = deferred._handoff_completion_tracker
+    assert tracker.drain_completed() == [(2, True, False)]
+    pulling._record_handoff_completion_notification(2, failed=True, source_safe=False)
+    tracker.report.side_effect = [zmq.Again(), None]
+    deferred._record_handoff_completion_notification(2, failed=True, source_safe=False)
+
+    with pytest.raises(RuntimeError, match="model-parallel KV handoffs remain active"):
+        deferred._reset_pending_kv_imports()
+    assert deferred._pending_deferred_reports == {2: True}
+    tracker.report.assert_called_once_with(2, True, True)
+    _admit_failed_or_aborted_handoff(ranks, admittable=True)
+    assert active.exception() is pending.local_error
+    assert not deferred._deferred_kv_handoffs
+    assert deferred.pending_kv_import_count == 1
+    with pytest.raises(RuntimeError, match="model-parallel peer"):
+        queued.result()
+    deferred._notify_request_error.assert_called_once_with(2, queued.exception(), source_safe=False)
+    tracker.report.assert_called_once_with(2, True, True)
+    assert tracker.drain_completed() == []
+
+    deferred._poll_pending_kv_imports()
+    assert tracker.report.call_args_list == [mock.call(2, True, True)] * 2
+    # The mock's None result bypasses wraps, so deliver the successful retry.
+    HandoffCompletionTracker.report(tracker, *tracker.report.call_args.args)
+    _broadcast_completion(ranks, 2, failed=True, source_safe=True)
+    _admit_failed_or_aborted_handoff(ranks, admittable=False)
+    for engine in ranks:
+        assert engine.pending_kv_import_count == 0
+        assert not engine._pending_deferred_reports
+        engine._notify_request_error.assert_called_once()
+        engine._notify_kv_read_done.assert_called_once_with(2)
+        engine._notify_request_aborted.assert_called_once_with(2, source_safe=True)
+    assert pulling.context.kv_block_allocator.get_total_used() == 0
+    _drain_loop(handoff_loop)
+
+
+def _assert_handoff_released(runtime, sent, request_id):
+    assert sent.count((b"prefill", [Headers.RELEASE_KV.value, request_id])) == 1
+    assert runtime.scheduler.reserved_engine("prefill", request_id) is None
+    assert runtime.scheduler.reserved_engine("decode", request_id) is None
+    assert runtime.scheduler.assigned_engine("decode", request_id) is None
+    assert request_id not in runtime.terminating_request_ids
+
+
+def test_schedule_requests_preserves_batch_final_decisions_on_zmq_again(handoff_loop):
+    ranks = _handoff_ranks(handoff_loop, blocks=2)
+    coordinator, peer = ranks
+    _setup_handoff_scheduler(*ranks)
+    runtime, sent = _reserve_handoff(coordinator, 2, 3)
+    futures = [_submit_pull(engine, req) for engine in ranks for req in (2, 3)]
+    for pending in coordinator._pending_kv_imports:
+        pending.local_error = RuntimeError("pull failed")
+    for engine in ranks:
+        engine._poll_pending_kv_imports()
+    for engine in ranks:
+        assert engine.schedule_requests() == 2
+    _admit_failed_or_aborted_handoff(ranks, admittable=True)
+    assert all(isinstance(future.exception(), RuntimeError) for future in futures)
+
+    for engine in ranks:
+        for pending in engine._quarantined_kv_imports:
+            pending.handle.storage_safe = True
+        engine._poll_pending_kv_imports()
+        assert set(engine._retained_failed_kv_imports) == {2, 3}
+
+    with mock.patch.object(
+        coordinator, "_notify_request_aborted", side_effect=[zmq.Again()]
+    ) as send:
+        for engine in ranks:
+            assert engine.schedule_requests() == 2
+            assert engine.pending_kv_import_count == 0
+            assert not engine._failed_handoff_requests
+            assert not engine._retained_failed_kv_imports
+            assert engine.context.kv_block_allocator.get_total_used() == 0
+            assert engine.context.kv_block_allocator.get_allocatable_count() == 2
+        send.assert_called_once_with(2, source_safe=True)
+    assert coordinator._handoff_completion_tracker.drain_completed() == []
+    assert not peer._pending_coordinator_notifications
+    assert list(coordinator._pending_coordinator_notifications) == [
+        ("_notify_request_aborted", (2,), {"source_safe": True}),
+        ("_notify_kv_read_done", (3,), {}),
+        ("_notify_request_aborted", (3,), {"source_safe": True}),
+    ]
+    coordinator._notify_kv_read_done.assert_called_once_with(2)
+    assert {2, 3} <= runtime.terminating_request_ids
+    assert runtime.scheduler.reserved_engine("prefill", 3) == b"prefill"
+
+    for engine in ranks:
+        assert engine.schedule_requests() == 0
+        assert not engine._pending_coordinator_notifications
+        assert engine.context.kv_block_allocator.get_allocatable_count() == 2
+    assert coordinator._notify_kv_read_done.call_args_list == [mock.call(2), mock.call(3)]
+    assert coordinator._notify_request_aborted.call_args_list == [
+        mock.call(2, source_safe=True),
+        mock.call(3, source_safe=True),
+    ]
+    for request_id in (2, 3):
+        _assert_handoff_released(runtime, sent, request_id)
+    _drain_loop(handoff_loop)
+
+
+@pytest.mark.parametrize("notification", ["_notify_request_error", "_notify_request_aborted"])
+def test_schedule_waiting_requests_retries_mp_admission_notification(handoff_loop, notification):
+    ranks = _handoff_ranks(handoff_loop)
+    coordinator, peer = ranks
+    _setup_handoff_scheduler(*ranks)
+    runtime, sent = _reserve_handoff(coordinator, 2)
+    futures = [_submit_pull(engine, 2) for engine in ranks]
+    cancel = notification == "_notify_request_aborted"
+    if cancel:
+        runtime.abort_request(2)
+        coordinator.socket_for_receiving_requests.recv_multipart.side_effect = [
+            [msgpack.packb([Headers.ABORT_REQUEST.value, 2])],
+            zmq.Again(),
+        ]
+    else:
+        peer._pending_kv_imports[0].local_error = RuntimeError("pull failed")
+    for engine in ranks:
+        engine._kv_transfer_role = "decode"
+        handle = engine._pending_kv_imports[0].handle
+        handle.storage_safe = True
+        handle.poll = mock.Mock(return_value=True)
+        engine._poll_pending_kv_imports()
+    for engine in ranks:
+        assert engine.schedule_requests() == (2 if cancel else 1)
+        assert engine.context.kv_block_allocator.get_allocatable_count() == 0
+    _assert_handoff_schedule(ranks, True)
+
+    with mock.patch.object(coordinator, notification, side_effect=[zmq.Again()]) as send:
+        for engine, future in zip(ranks, futures):
+            engine.schedule_waiting_requests()
+            assert engine.context.kv_block_allocator.get_allocatable_count() == 1
+            assert engine.pending_kv_import_count == 0
+            assert not engine._handoff_completion_notifications
+            if cancel:
+                assert future.cancelled()
+            else:
+                with pytest.raises(RuntimeError, match="pull failed|model-parallel peer"):
+                    future.result()
+        send.assert_called_once()
+    _assert_handoff_schedule(ranks, False)
+    assert not peer._pending_coordinator_notifications
+    args = (2,) if cancel else (2, futures[0].exception())
+    assert list(coordinator._pending_coordinator_notifications) == [
+        (notification, args, {"source_safe": True})
+    ]
+    assert runtime.scheduler.reserved_engine("decode", 2) == b"decode"
+
+    for engine in ranks:
+        engine._poll_pending_kv_imports()
+        assert not engine._pending_coordinator_notifications
+        assert engine.context.kv_block_allocator.get_allocatable_count() == 1
+    getattr(coordinator, notification).assert_called_once_with(*args, source_safe=True)
+    _assert_handoff_released(runtime, sent, 2)
+    _drain_loop(handoff_loop)
+
+
+@pytest.mark.parametrize("report_error", [zmq.Again, RuntimeError])
+def test_schedule_waiting_requests_retries_mp_safety_upgrade_in_lockstep(
+    handoff_loop, report_error
+):
+    ranks = _handoff_ranks(handoff_loop, blocks=2, hybrid=True)
+    coordinator, peer = ranks
+    _setup_handoff_scheduler(*ranks)
+    runtime, sent = _reserve_handoff(coordinator, 2)
+    futures = [_submit_pull(engine, 2) for engine in ranks]
+    coordinator._pending_kv_imports[0].local_error = RuntimeError("pull failed")
+    for engine in ranks:
+        engine._kv_transfer_role = "decode"
+        pending = engine._pending_kv_imports[0]
+        for handle in engine._pending_transfer_handles(pending):
+            handle.storage_safe = engine is coordinator
+            handle.poll = mock.Mock(return_value=True)
+        engine._poll_pending_kv_imports()
+    for engine in ranks:
+        assert engine.schedule_requests() == 1
+        assert engine._handoff_completion_notifications == {2: (True, False)}
+    undecided = []
+    for engine in ranks:
+        block = engine.context.kv_block_allocator.allocate_memory_blocks(1).item()
+        pending = _pending_import(engine, 1, block, 101)
+        pending.handle = mock.Mock()
+        pending.handle.poll.return_value = False
+        engine._pending_kv_imports.appendleft(pending)
+        undecided.append(pending)
+    reading = peer._pending_kv_imports[-1]
+    for handle in peer._pending_transfer_handles(reading):
+        handle.storage_safe = True
+
+    error = report_error()
+    with mock.patch.object(
+        peer._handoff_completion_tracker, "report", side_effect=[error]
+    ) as report:
+        for engine, future, pending in zip(ranks, futures, undecided):
+            if engine is peer and report_error is RuntimeError:
+                with pytest.raises(RuntimeError) as exc:
+                    engine.schedule_waiting_requests()
+                assert exc.value is error
+            else:
+                engine.schedule_waiting_requests()
+            assert list(engine._pending_kv_imports) == [pending]
+            assert engine._failed_handoff_requests == {2}
+            assert isinstance(future.exception(), RuntimeError)
+            assert engine.pending_kv_import_count == 2
+            assert set(engine._retained_failed_kv_imports) == {2}
+            assert engine._retained_failed_kv_imports[2].future is future
+            assert engine.context.kv_block_allocator.get_allocatable_count() == 0
+            assert engine.context.mamba_metadata.mamba_state_free_slot_count == 0
+        report.assert_called_once_with(2, False, True)
+    _assert_handoff_schedule(ranks, False)
+    assert peer._pending_deferred_reports == {2: False}
+    assert coordinator._handoff_completion_tracker.drain_completed() == []
+    assert runtime.scheduler.reserved_engine("prefill", 2) == b"prefill"
+
+    peer._poll_pending_kv_imports()
+    assert not peer._pending_deferred_reports
+    assert peer._handoff_completion_tracker.report.call_args_list == [
+        mock.call(2, False, False),
+        mock.call(2, False, True),
+    ]
+    with mock.patch.object(
+        coordinator, "_notify_request_aborted", side_effect=[zmq.Again()]
+    ) as send:
+        for engine, pending in zip(ranks, undecided):
+            with mock.patch.object(
+                engine,
+                "_record_handoff_completion_notification",
+                wraps=engine._record_handoff_completion_notification,
+            ) as record:
+                assert engine.schedule_requests() == 1
+                record.assert_called_once_with(2, True, True, flush_notifications=False)
+            assert list(engine._pending_kv_imports) == [pending]
+            assert engine.pending_kv_import_count == 1
+            assert not engine._failed_handoff_requests
+            assert not engine._retained_failed_kv_imports
+            assert engine.context.kv_block_allocator.get_allocatable_count() == 1
+            assert engine.context.mamba_metadata.mamba_state_free_slot_count == 1
+        send.assert_called_once_with(2, source_safe=True)
+    assert not peer._pending_coordinator_notifications
+    assert list(coordinator._pending_coordinator_notifications) == [
+        ("_notify_request_aborted", (2,), {"source_safe": True})
+    ]
+    assert 2 in runtime.terminating_request_ids
+
+    for engine in ranks:
+        engine._poll_pending_kv_imports()
+        assert not engine._pending_coordinator_notifications
+        assert engine.context.kv_block_allocator.get_allocatable_count() == 1
+        assert engine.context.mamba_metadata.freed == [20]
+    coordinator._notify_kv_read_done.assert_called_once_with(2)
+    coordinator._notify_request_aborted.assert_called_once_with(2, source_safe=True)
+    _assert_handoff_released(runtime, sent, 2)
+    _drain_loop(handoff_loop)
+
+
+def test_schedule_requests_retries_kv_read_done_after_admission(handoff_loop):
+    ranks = _handoff_ranks(handoff_loop)
+    coordinator, peer = ranks
+    _setup_handoff_scheduler(coordinator, peer)
+    runtime, sent = _reserve_handoff(coordinator, 2)
+    for engine in ranks:
+        _submit_pull(engine, 2)
+        handle = engine._pending_kv_imports[0].handle
+        handle.storage_safe = True
+        handle.poll = mock.Mock(return_value=True)
+        engine._poll_pending_kv_imports()
+
+    with mock.patch.object(coordinator, "_notify_kv_read_done", side_effect=zmq.Again) as send:
+        for engine in ranks:
+            assert engine.schedule_requests() == 1
+            assert engine._handoff_completion_notifications == {2: (False, True)}
+            with mock.patch.object(engine, "_finalize_kv_handoff_import"):
+                assert engine._admit_pending_kv_imports() == 1
+        assert not coordinator._handoff_completion_notifications
+        assert list(coordinator._pending_coordinator_notifications) == [
+            ("_notify_kv_read_done", (2,), {})
+        ]
+        assert runtime.scheduler.reserved_engine("prefill", 2) == b"prefill"
+        with pytest.raises(RuntimeError, match="model-parallel KV handoffs remain active"):
+            coordinator._reset_pending_kv_imports()
+        assert send.call_args_list == [mock.call(2)] * 3
+
+    coordinator._poll_pending_kv_imports()
+    assert not coordinator._pending_coordinator_notifications
+    assert sent.count((b"prefill", [Headers.RELEASE_KV.value, 2])) == 1
+    assert runtime.scheduler.reserved_engine("prefill", 2) is None
+    coordinator._reset_pending_kv_imports()
+    _drain_loop(handoff_loop)
+
+
+def test_schedule_requests_mp_deferred_abort_batch_survives_zmq_again(handoff_loop):
+    ranks = _handoff_ranks(handoff_loop)
+    coordinator, peer = ranks
+    _setup_handoff_scheduler(*ranks)
+    held = [engine.context.kv_block_allocator.allocate_memory_blocks(1) for engine in ranks]
+    futures = [_submit_pull(engine, req) for engine in ranks for req in (2, 3)]
+    coordinator.socket_for_receiving_requests.recv_multipart.side_effect = [
+        [msgpack.packb([Headers.ABORT_REQUEST.value, 2])],
+        [msgpack.packb([Headers.ABORT_REQUEST.value, 3])],
+        zmq.Again(),
+    ]
+    report = peer._handoff_completion_tracker.report
+    deliver = report.side_effect
+
+    def block_first_report(request_id, failed, source_safe):
+        assert request_id == 2
+        assert peer._pending_deferred_reports == {2: False, 3: False}
+        report.side_effect = deliver
+        raise zmq.Again()
+
+    report.side_effect = block_first_report
+    for engine in ranks:
+        assert engine.schedule_requests() == 2
+        assert not engine._deferred_kv_handoffs
+        assert set(engine._aborted_deferred_kv_handoffs) == {2, 3}
+    assert peer._pending_deferred_reports == {2: False}
+    assert report.call_args_list == [mock.call(2, False, True), mock.call(3, False, True)]
+    assert not any(future.done() for future in futures)
+
+    for engine, blocks in zip(ranks, held):
+        engine.context.kv_block_allocator.release_memory_blocks(blocks)
+        engine._poll_pending_kv_imports()
+        assert not engine._kv_transfer_agent.calls
+    assert not peer._pending_deferred_reports
+    assert report.call_count == 3
+    report.assert_called_with(2, False, True)
+    coordinator.socket_for_receiving_requests.recv_multipart.side_effect = zmq.Again
+    for engine in ranks:
+        assert engine.schedule_requests() == 2
+    _admit_failed_or_aborted_handoff(ranks, admittable=True)
+    assert all(future.cancelled() for future in futures)
+    _drain_loop(handoff_loop)
+
+
+@pytest.mark.parametrize("notification", ["_notify_kv_read_done", "_notify_request_aborted"])
+def test_schedule_requests_single_rank_quarantine_retry_on_zmq_again(handoff_loop, notification):
+    (engine,) = _handoff_ranks(handoff_loop, world_size=1)
+    _setup_handoff_scheduler(engine)
+    runtime, sent = _reserve_handoff(engine, 2)
+    future = _submit_pull(engine, 2)
+    pending = engine._pending_kv_imports[0]
+    pending.local_error = RuntimeError("pull failed")
+    assert engine.schedule_requests() == 0
+    assert engine._admit_pending_kv_imports() == 0
+    assert future.exception() is pending.local_error
+    pending.handle.storage_safe = True
+
+    with mock.patch.object(engine, notification, side_effect=[zmq.Again()]) as send:
+        assert engine.schedule_requests() == 0
+        send.assert_called_once()
+    assert not engine._quarantined_kv_imports and not engine._failed_handoff_requests
+    assert engine._pending_coordinator_notifications[0][0] == notification
+    assert engine.pending_kv_import_count == 0
+    assert engine.context.kv_block_allocator.get_allocatable_count() == 1
+    assert 2 in runtime.terminating_request_ids
+    if notification == "_notify_kv_read_done":
+        assert runtime.scheduler.reserved_engine("prefill", 2) == b"prefill"
+        engine._notify_request_aborted.assert_not_called()
+
+    assert engine.schedule_requests() == 0
+    assert not engine._quarantined_kv_imports
+    assert engine.pending_kv_import_count == 0
+    assert engine.context.kv_block_allocator.get_total_used() == 0
+    engine._notify_request_aborted.assert_called_once_with(2, source_safe=True)
+    _assert_handoff_released(runtime, sent, 2)
+    _drain_loop(handoff_loop)
+
+
+def test_schedule_requests_single_rank_deferred_abort_survives_zmq_again_without_starting_pull(
+    handoff_loop,
+):
+    (engine,) = _handoff_ranks(handoff_loop, world_size=1)
+    _setup_handoff_scheduler(engine)
+    runtime, sent = _reserve_handoff(engine, 2)
+    allocator = engine.context.kv_block_allocator
+    occupied = allocator.allocate_memory_blocks(1)
+    queued = _submit_pull(engine, 2)
+    assert engine._deferred_kv_handoffs[0].future is queued
+    runtime.abort_request(2)
+    assert sent == [(b"decode", [Headers.ABORT_REQUEST.value, 2])]
+    engine.socket_for_receiving_requests.recv_multipart.side_effect = [
+        [msgpack.packb(sent[0][1])],
+        zmq.Again(),
+    ]
+    with mock.patch.object(engine, "_notify_request_aborted", side_effect=zmq.Again) as send:
+        assert engine.schedule_requests() == 1
+        send.assert_called_once_with(2, source_safe=True)
+        with pytest.raises(RuntimeError, match="notifications remain pending"):
+            engine._reset_pending_kv_imports()
+        assert send.call_args_list == [mock.call(2, source_safe=True)] * 3
+    assert 2 in runtime.terminating_request_ids
+    assert runtime.scheduler.reserved_engine("prefill", 2) == b"prefill"
+    assert runtime.scheduler.assigned_engine("decode", 2) == b"decode"
+    assert not engine._deferred_kv_handoffs
+    assert not engine._aborted_deferred_kv_handoffs and queued.cancelled()
+    assert engine.pending_kv_import_count == 0
+    assert list(engine._pending_coordinator_notifications) == [
+        ("_notify_request_aborted", (2,), {"source_safe": True})
+    ]
+    allocator.release_memory_blocks(occupied)
+    assert engine._drain_deferred_kv_handoffs() == 0
+    assert not engine._kv_transfer_agent.calls
+
+    engine._poll_pending_kv_imports()
+    engine._notify_request_aborted.assert_called_once_with(2, source_safe=True)
+    assert queued.cancelled() and not engine._aborted_deferred_kv_handoffs
+    assert not engine._kv_transfer_agent.calls
+    _assert_handoff_released(runtime, sent, 2)
+    engine._reset_pending_kv_imports()
+    _drain_loop(handoff_loop)
+
+
+def test_mp_final_safety_retirement_retries_on_normal_poll_after_notify_error(handoff_loop):
+    ranks = _handoff_ranks(handoff_loop)
+    coordinator, peer = ranks
+    runtime, sent = _reserve_handoff(coordinator, 2)
+    futures = [_submit_pull(engine, 2) for engine in ranks]
+    failed, reading = [engine._pending_kv_imports[0] for engine in ranks]
+    failed.local_error = RuntimeError("pull failed")
+    for engine in ranks:
+        engine._poll_pending_kv_imports()
+    _broadcast_completion(ranks, 2, failed=True, source_safe=False)
+    _admit_failed_or_aborted_handoff(ranks, admittable=True)
+    assert all(isinstance(future.exception(), RuntimeError) for future in futures)
+
+    failed.handle.storage_safe = True
+    coordinator._poll_pending_kv_imports()
+    assert coordinator._retained_failed_kv_imports == {2: failed}
+    reading.handle.storage_safe = True
+    peer._poll_pending_kv_imports()
+    tracker = coordinator._handoff_completion_tracker
+    decisions = tracker.drain_completed()
+    assert decisions == [(2, True, True)]
+    assert tracker.drain_completed() == []
+    peer._record_handoff_completion_notification(*decisions[0])
+    with mock.patch.object(
+        coordinator, "_notify_request_aborted", side_effect=RuntimeError("send")
+    ):
+        with pytest.raises(RuntimeError, match="send"):
+            coordinator._record_handoff_completion_notification(*decisions[0])
+
+    assert list(coordinator._pending_coordinator_notifications) == [
+        ("_notify_request_aborted", (2,), {"source_safe": True})
+    ]
+    for engine in ranks:
+        assert not engine._failed_handoff_requests and not engine._retained_failed_kv_imports
+        assert engine.pending_kv_import_count == 0
+        assert engine.context.kv_block_allocator.get_allocatable_count() == 1
+    assert 2 in runtime.terminating_request_ids
+
+    coordinator._poll_pending_kv_imports()
+
+    assert not coordinator._pending_coordinator_notifications
+    coordinator._notify_kv_read_done.assert_called_once_with(2)
+    assert not coordinator._failed_handoff_requests
+    assert not coordinator._retained_failed_kv_imports
+    assert coordinator.context.kv_block_allocator.get_total_used() == 0
+    coordinator._notify_request_aborted.assert_called_once_with(2, source_safe=True)
+    _assert_handoff_released(runtime, sent, 2)
+    _drain_loop(handoff_loop)
+
+
+def test_single_rank_deferred_abort_preserves_notification_when_send_raises(handoff_loop):
+    (engine,) = _handoff_ranks(handoff_loop, world_size=1)
+    runtime, sent = _reserve_handoff(engine, 2)
+    engine.context.kv_block_allocator.allocate_memory_blocks(1)
+    queued = _submit_pull(engine, 2)
+    runtime.abort_request(2)
+    with mock.patch.object(engine, "_notify_request_aborted", side_effect=RuntimeError("send")):
+        with pytest.raises(RuntimeError, match="send"):
+            engine.abort_kv_handoff(2)
+    assert not engine._deferred_kv_handoffs
+    assert not engine._aborted_deferred_kv_handoffs and queued.cancelled()
+    assert list(engine._pending_coordinator_notifications) == [
+        ("_notify_request_aborted", (2,), {"source_safe": True})
+    ]
+
+    engine._poll_pending_kv_imports()
+    assert not engine._pending_coordinator_notifications
+    assert queued.cancelled() and not engine._deferred_kv_handoffs
+    assert not engine._aborted_deferred_kv_handoffs
+    engine._notify_request_aborted.assert_called_once_with(2, source_safe=True)
+    _assert_handoff_released(runtime, sent, 2)
+    _drain_loop(handoff_loop)
+
+
+@pytest.mark.parametrize("deferred_rank", [0, 1])
+def test_reset_before_admission_waits_for_deferred_peer_failure(handoff_loop, deferred_rank):
+    ranks = _handoff_ranks(handoff_loop)
+    runtime, sent = _reserve_handoff(ranks[0], 2)
+    deferred, pulling = ranks[deferred_rank], ranks[1 - deferred_rank]
+    allocator = deferred.context.kv_block_allocator
+    held = allocator.allocate_memory_blocks(1)
+    queued = _submit_pull(deferred, 2)
+    active = _submit_pull(pulling, 2)
+    handoff = deferred._deferred_kv_handoffs[0]
+    pending = pulling._pending_kv_imports[0]
+    pending.local_error = RuntimeError("pull failed")
+    pending.handle.storage_safe = True
+    pulling._poll_pending_kv_imports()
+
+    # The tracker has the failure, but the deferred rank has not seen it yet.
+    for engine in ranks:
+        with pytest.raises(RuntimeError, match="model-parallel KV handoffs remain active"):
+            engine._reset_pending_kv_imports()
+        assert engine.pending_kv_import_count == 1
+        engine._notify_request_error.assert_not_called()
+    assert list(deferred._deferred_kv_handoffs) == [handoff]
+    assert list(pulling._pending_kv_imports) == [pending]
+    assert not queued.done() and not active.done()
+    deferred._handoff_completion_tracker.report.assert_not_called()
+    assert runtime.scheduler.reserved_engine("prefill", 2) == b"prefill"
+    assert runtime.scheduler.reserved_engine("decode", 2) == b"decode"
+
+    for engine in ranks:
+        engine._poll_pending_kv_imports()
+    _broadcast_completion(ranks, 2, failed=True, source_safe=False)
+    deferred._handoff_completion_tracker.report.assert_called_once_with(2, True, True)
+    allocator.release_memory_blocks(held)
+
+    for engine in ranks:
+        with pytest.raises(RuntimeError, match="model-parallel KV handoffs remain active"):
+            engine._reset_pending_kv_imports()
+        assert not engine._failed_handoff_requests
+        assert engine._handoff_completion_notifications == {2: (True, False)}
+        engine._handoff_completion_tracker.report.assert_called_once_with(2, True, True)
+    assert not queued.done() and not active.done()
+    _admit_failed_or_aborted_handoff(ranks, admittable=True)
+    for engine in ranks:
+        assert engine._failed_handoff_requests == {2}
+    with pytest.raises(RuntimeError, match="model-parallel peer"):
+        queued.result()
+    assert active.exception() is pending.local_error
+    for engine, future in ((deferred, queued), (pulling, active)):
+        engine._notify_request_error.assert_called_once_with(
+            2, future.exception(), source_safe=False
+        )
+    assert pulling._retained_failed_kv_imports == {2: pending}
+    assert 2 in runtime.terminating_request_ids
+    assert runtime.scheduler.reserved_engine("prefill", 2) == b"prefill"
+
+    _broadcast_completion(ranks, 2, failed=True, source_safe=True)
+    assert not ranks[0]._handoff_completion_tracker._reports
+    _assert_handoff_released(runtime, sent, 2)
+    for engine in ranks:
+        engine._reset_pending_kv_imports()
+        assert engine.pending_kv_import_count == 0
+        assert engine.context.kv_block_allocator.get_total_used() == 0
+    _drain_loop(handoff_loop)
+
+
+@pytest.mark.parametrize("state", ["unpolled", "succeeded", "failed"])
+def test_reset_discards_safe_unadmitted_pull_without_abort(handoff_loop, state):
+    (engine,) = _handoff_ranks(handoff_loop, world_size=1)
+    runtime, sent = _reserve_handoff(engine, 2)
+    future = _submit_pull(engine, 2)
+    pending = engine._pending_kv_imports[0]
+    pending.handle.storage_safe = True
+    pending.handle.poll = mock.Mock(return_value=True)
+    if state == "failed":
+        pending.local_error = RuntimeError("pull failed")
+    if state != "unpolled":
+        assert engine._poll_pending_kv_imports() == 1
+        assert engine._handoff_completion_notifications == {2: (state == "failed", True)}
+
+    engine._reset_pending_kv_imports()
+
+    assert future.cancelled()
+    assert engine.pending_kv_import_count == 0
+    assert not engine._handoff_completion_notifications
+    if state == "failed":
+        engine._notify_request_error.assert_called_once_with(
+            2, pending.local_error, source_safe=True
+        )
+    else:
+        engine._notify_request_error.assert_called_once_with(2, mock.ANY, source_safe=True)
+        error = engine._notify_request_error.call_args.args[1]
+        assert str(error) == "KV handoff cancelled by engine reset"
+    _assert_handoff_released(runtime, sent, 2)
+    assert engine.context.kv_block_allocator.get_total_used() == 0
+    _drain_loop(handoff_loop)
+
+
+def test_admission_and_quarantine_poll_preserve_state_when_notification_raises(handoff_loop):
+    deferred, _ = _handoff_ranks(handoff_loop)
+    allocator = deferred.context.kv_block_allocator
+    held = allocator.allocate_memory_blocks(1)
+    queued = _submit_pull(deferred, 2)
+    deferred._record_handoff_completion_notification(2, failed=True, source_safe=False)
+    allocator.release_memory_blocks(held)
+
+    deferred._kv_transfer_role = "decode"
+    with mock.patch.object(deferred, "_notify_request_error", side_effect=[zmq.Again()]):
+        deferred.schedule_waiting_requests()
+    assert not deferred._deferred_kv_handoffs and not deferred._handoff_completion_notifications
+    assert deferred._failed_handoff_requests == {2}
+    with pytest.raises(RuntimeError, match="model-parallel peer"):
+        queued.result()
+    assert list(deferred._pending_coordinator_notifications) == [
+        ("_notify_request_error", (2, queued.exception()), {"source_safe": False})
+    ]
+    assert deferred._drain_deferred_kv_handoffs() == 0
+    assert not deferred._kv_transfer_agent.calls
+
+    deferred._poll_pending_kv_imports()
+    assert not deferred._pending_coordinator_notifications
+    deferred._notify_request_error.assert_called_once_with(2, queued.exception(), source_safe=False)
+    deferred._record_handoff_completion_notification(2, failed=True, source_safe=True)
+    assert deferred.pending_kv_import_count == 0
+
+    (engine,) = _handoff_ranks(handoff_loop, world_size=1)
+    runtime, sent = _reserve_handoff(engine, 2)
+    future = _submit_pull(engine, 2)
+    pending = engine._pending_kv_imports[0]
+    pending.local_error = RuntimeError("pull failed")
+    engine._poll_pending_kv_imports()
+    engine._admit_pending_kv_imports()
+    assert future.exception() is pending.local_error
+    pending.handle.storage_safe = True
+
+    with mock.patch.object(engine, "_notify_request_aborted", side_effect=RuntimeError("send")):
+        with pytest.raises(RuntimeError, match="send"):
+            engine._poll_quarantined_kv_imports()
+    assert not engine._quarantined_kv_imports and not engine._failed_handoff_requests
+    assert engine.context.kv_block_allocator.get_allocatable_count() == 1
+    assert list(engine._pending_coordinator_notifications) == [
+        ("_notify_request_aborted", (2,), {"source_safe": True})
+    ]
+
+    engine._poll_pending_kv_imports()
+    engine._notify_kv_read_done.assert_called_once_with(2)
+    assert engine.pending_kv_import_count == 0
+    assert engine.context.kv_block_allocator.get_total_used() == 0
+    engine._notify_request_aborted.assert_called_once_with(2, source_safe=True)
+    _assert_handoff_released(runtime, sent, 2)
+    _drain_loop(handoff_loop)
+
+
+@pytest.mark.parametrize(
+    "notification", ["_notify_request_error", "_notify_kv_read_done", "_notify_request_aborted"]
+)
+def test_single_rank_settled_failure_retries_admission_notification(handoff_loop, notification):
+    (engine,) = _handoff_ranks(handoff_loop, world_size=1)
+    runtime, sent = _reserve_handoff(engine, 2)
+    future = _submit_pull(engine, 2)
+    pending = engine._pending_kv_imports[0]
+    error = pending.local_error = RuntimeError("pull failed")
+    engine._poll_pending_kv_imports()
+    pending.handle.storage_safe = True
+
+    engine._kv_transfer_role = "decode"
+    with mock.patch.object(engine, notification, side_effect=[zmq.Again()]) as send:
+        engine.schedule_waiting_requests()
+        send.assert_called_once()
+    ordered = [
+        ("_notify_request_error", (2, error), {"source_safe": False}),
+        ("_notify_kv_read_done", (2,), {}),
+        ("_notify_request_aborted", (2,), {"source_safe": True}),
+    ]
+    blocked = [name for name, _, _ in ordered].index(notification)
+    assert list(engine._pending_coordinator_notifications) == ordered[blocked:]
+    assert not engine._pending_kv_imports and not engine._handoff_completion_notifications
+    assert pending.reported_source_safe is True and future.exception() is error
+    assert not engine._retained_failed_kv_imports and not engine._failed_handoff_requests
+    assert not engine._quarantined_kv_imports
+    assert engine.context.kv_block_allocator.get_allocatable_count() == 1
+
+    engine._poll_pending_kv_imports()
+    assert not engine._pending_coordinator_notifications
+    engine._notify_request_error.assert_called_once_with(2, error, source_safe=False)
+    engine._notify_kv_read_done.assert_called_once_with(2)
+    engine._notify_request_aborted.assert_called_once_with(2, source_safe=True)
+    assert future.exception() is error
+    assert pending.reported_source_safe is True
+    assert engine.pending_kv_import_count == 0 and not engine._handoff_completion_notifications
+    assert not engine._retained_failed_kv_imports and not engine._failed_handoff_requests
+    assert engine.context.kv_block_allocator.get_total_used() == 0
+    _assert_handoff_released(runtime, sent, 2)
+    _drain_loop(handoff_loop)
+
+
+@pytest.mark.parametrize(
+    "failure, message",
+    [(zmq.Again(), "may still access cache storage"), (RuntimeError("send"), "send")],
+)
+def test_single_rank_reset_preserves_queues_when_notification_raises(
+    handoff_loop, failure, message
+):
+    (engine,) = _handoff_ranks(handoff_loop, world_size=1, blocks=2)
+    allocator = engine.context.kv_block_allocator
+    first = _submit_pull(engine, 1)
+    second = _submit_pull(engine, 2)
+    unsafe, safe = engine._pending_kv_imports
+    unsafe.handle.wait = mock.Mock(side_effect=TimeoutError)
+    safe.handle.storage_safe = True
+    safe.handle.poll = mock.Mock(return_value=True)
+    engine._poll_pending_kv_imports()
+
+    with mock.patch.object(engine, "_notify_request_error", side_effect=failure) as send:
+        with pytest.raises(RuntimeError, match=message):
+            engine._reset_pending_kv_imports()
+        send.assert_called_once_with(2, mock.ANY, source_safe=True)
+    assert list(engine._pending_kv_imports) == [unsafe]
+    assert not engine._handoff_completion_notifications
+    assert not first.done() and second.cancelled()
+    assert allocator.get_total_used() == 1
+    assert list(engine._pending_coordinator_notifications) == [
+        ("_notify_request_error", (2, send.call_args.args[1]), {"source_safe": True})
+    ]
+
+    with pytest.raises(RuntimeError, match="may still access cache storage"):
+        engine._reset_pending_kv_imports()
+    engine._notify_request_error.assert_called_once_with(2, mock.ANY, source_safe=True)
+    assert list(engine._pending_kv_imports) == [unsafe]
+    assert not engine._handoff_completion_notifications
+    assert not first.done() and second.cancelled()
+    assert allocator.get_total_used() == 1
+
+    unsafe.handle.storage_safe = True
+    unsafe.handle.wait.side_effect = None
+    engine._reset_pending_kv_imports()
+    engine._notify_request_error.assert_called_with(1, mock.ANY, source_safe=True)
+    assert first.cancelled() and engine.pending_kv_import_count == 0
+    assert allocator.get_total_used() == 0
+    _drain_loop(handoff_loop)
+
+
+def test_reset_releases_single_rank_deferred_reservations(handoff_loop):
+    (engine,) = _handoff_ranks(handoff_loop, world_size=1)
+    runtime, sent = _reserve_handoff(engine, 2)
+    engine.context.kv_block_allocator.allocate_memory_blocks(1)
+    queued = _submit_pull(engine, 2)
+    assert engine._deferred_kv_handoffs
+
+    with mock.patch.object(engine, "_notify_request_error", side_effect=zmq.Again):
+        with pytest.raises(RuntimeError, match="notifications remain pending"):
+            engine._reset_pending_kv_imports()
+    assert not engine._deferred_kv_handoffs and queued.cancelled()
+    assert engine._pending_coordinator_notifications[0][0] == "_notify_request_error"
+
+    engine._reset_pending_kv_imports()
+
+    assert queued.cancelled() and engine.pending_kv_import_count == 0
+    engine._notify_request_error.assert_called_once_with(2, mock.ANY, source_safe=True)
+    error = engine._notify_request_error.call_args.args[1]
+    assert str(error) == "KV handoff cancelled by engine reset"
+    _assert_handoff_released(runtime, sent, 2)
+    _drain_loop(handoff_loop)
+
+
+def test_reset_releases_single_rank_quarantine_when_pull_settles(handoff_loop):
+    (engine,) = _handoff_ranks(handoff_loop, world_size=1)
+    runtime, sent = _reserve_handoff(engine, 2)
+    future = _submit_pull(engine, 2)
+    pending = engine._pending_kv_imports[0]
+    pending.local_error = RuntimeError("pull failed")
+    engine._poll_pending_kv_imports()
+    engine._admit_pending_kv_imports()
+    assert future.exception() is pending.local_error
+    assert engine._quarantined_kv_imports == [pending]
+    assert runtime.scheduler.reserved_engine("prefill", 2) == b"prefill"
+    pending.handle.wait = partial(setattr, pending.handle, "storage_safe", True)
+
+    with mock.patch.object(engine, "_notify_kv_read_done", side_effect=zmq.Again):
+        with pytest.raises(RuntimeError, match="notifications remain pending"):
+            engine._reset_pending_kv_imports()
+    assert not engine._quarantined_kv_imports and not engine._failed_handoff_requests
+    assert engine.context.kv_block_allocator.get_allocatable_count() == 1
+    assert list(engine._pending_coordinator_notifications) == [
+        ("_notify_kv_read_done", (2,), {}),
+        ("_notify_request_aborted", (2,), {"source_safe": True}),
+    ]
+
+    engine._reset_pending_kv_imports()
+
+    assert pending.handle.storage_safe and engine.pending_kv_import_count == 0
+    assert engine.context.kv_block_allocator.get_total_used() == 0
+    engine._notify_kv_read_done.assert_called_once_with(2)
+    engine._notify_request_aborted.assert_called_once_with(2, source_safe=True)
+    _assert_handoff_released(runtime, sent, 2)
+    _drain_loop(handoff_loop)
+
+
+def test_reset_acknowledges_single_rank_cancel_when_pull_settles(handoff_loop):
+    (engine,) = _handoff_ranks(handoff_loop, world_size=1)
+    runtime, sent = _reserve_handoff(engine, 2)
+    future = _submit_pull(engine, 2)
+    pending = engine._pending_kv_imports[0]
+    runtime.abort_request(2)
+    assert engine.abort_kv_handoff(2)
+    assert pending.cancel_requested and not pending.handle.storage_safe
+    pending.handle.wait = partial(setattr, pending.handle, "storage_safe", True)
+
+    engine._reset_pending_kv_imports()
+
+    assert pending.handle.storage_safe and future.cancelled()
+    engine._notify_request_aborted.assert_called_once_with(2, source_safe=True)
+    assert engine.context.kv_block_allocator.get_total_used() == 0
+    _assert_handoff_released(runtime, sent, 2)
+    _drain_loop(handoff_loop)
+
+
+def test_reset_preserves_local_success_while_peer_is_reading(handoff_loop):
+    ranks = _handoff_ranks(handoff_loop, blocks=2)
+    coordinator, peer = ranks
+    futures = [_submit_pull(engine, 2, prompt_length=4) for engine in ranks]
+    completed, reading = [engine._pending_kv_imports[0] for engine in ranks]
+    completed.handle.storage_safe = True
+    completed.handle.poll = mock.Mock(return_value=True)
+    assert not reading.handle.storage_safe
+    for engine in ranks:
+        engine._poll_pending_kv_imports()
+    tracker = coordinator._handoff_completion_tracker
+    tracker.report.assert_called_once_with(2, False, True)
+    assert tracker.drain_completed() == []
+
+    with pytest.raises(RuntimeError, match="model-parallel KV handoffs remain active"):
+        coordinator._reset_pending_kv_imports()
+    with pytest.raises(RuntimeError, match="may still access cache storage"):
+        peer._reset_pending_kv_imports()
+    assert tracker._reports == {2: {0: (False, True)}}
+    peer._handoff_completion_tracker.report.assert_not_called()
+    for engine, pending in zip(ranks, (completed, reading)):
+        assert list(engine._pending_kv_imports) == [pending]
+        assert engine._pending_prefill_block_hashes()
+        assert not engine._retained_failed_kv_imports and not engine._failed_handoff_requests
+        assert engine.pending_kv_import_count == 1
+        engine._notify_request_error.assert_not_called()
+    assert not any(future.done() for future in futures)
+    _assert_handoff_schedule(ranks, False)
+
+    reading.handle.storage_safe = True
+    reading.handle.poll = mock.Mock(return_value=True)
+    peer._poll_pending_kv_imports()
+    _broadcast_completion(ranks, 2, failed=False, source_safe=True)
+    for engine in ranks:
+        with pytest.raises(RuntimeError, match="model-parallel KV handoffs remain active"):
+            engine._reset_pending_kv_imports()
+    _assert_handoff_schedule(ranks, True)
+    assert [engine.pending_kv_import_count for engine in ranks] == [1, 1]
+    with mock.patch(
+        "megatron.core.inference.disaggregation.inference_state_handoff.admit_prefilled_decode"
+    ) as admit:
+        assert [engine._admit_pending_kv_imports() for engine in ranks] == [1, 1]
+        assert admit.call_count == 2
+    for engine in ranks:
+        assert engine.get_request(2).generated_tokens == [99]
+        assert engine.pending_kv_import_count == 0
+        assert not engine._pending_prefill_block_hashes()
+        engine._handoff_completion_tracker.report.assert_called_once_with(2, False, True)
+    _drain_loop(handoff_loop)
+
+
+def test_reset_preserves_safety_ack_until_final_broadcast_releases_prefill(handoff_loop):
+    ranks = _handoff_ranks(handoff_loop)
+    runtime, sent = _reserve_handoff(ranks[0], 2)
+    futures = [_submit_pull(engine, 2) for engine in ranks]
+    failed, reading = [engine._pending_kv_imports[0] for engine in ranks]
+    failed.local_error = RuntimeError("pull failed")
+    failed.handle.storage_safe = True
+    assert not reading.handle.storage_safe
+    for engine in ranks:
+        engine._poll_pending_kv_imports()
+    _broadcast_completion(ranks, 2, failed=True, source_safe=False)
+    _admit_failed_or_aborted_handoff(ranks, admittable=True)
+    assert all(isinstance(future.exception(), RuntimeError) for future in futures)
+    runtime.abort_request(2)
+    for engine in ranks:
+        assert engine.abort_kv_handoff(2)
+
+    reading.handle.storage_safe = True
+    for engine in ranks:
+        with pytest.raises(RuntimeError, match="model-parallel KV handoffs remain active"):
+            engine._reset_pending_kv_imports()
+    assert ranks[1]._quarantined_kv_imports == [reading]
+    ranks[1]._handoff_completion_tracker.report.assert_not_called()
+    ranks[1]._poll_pending_kv_imports()
+    for engine, pending in zip(ranks, (failed, reading)):
+        with pytest.raises(RuntimeError, match="model-parallel KV handoffs remain active"):
+            engine._reset_pending_kv_imports()
+        assert engine._retained_failed_kv_imports == {2: pending}
+        assert engine.pending_kv_import_count == 1
+        assert engine.context.kv_block_allocator.get_total_used() == 1
+        engine._handoff_completion_tracker.report.assert_called_once_with(2, True, True)
+        engine._notify_kv_read_done.assert_not_called()
+    assert runtime.scheduler.reserved_engine("prefill", 2) == b"prefill"
+    assert 2 in runtime.terminating_request_ids
+
+    _broadcast_completion(ranks, 2, failed=True, source_safe=True)
+    assert sent.count((b"prefill", [Headers.RELEASE_KV.value, 2])) == 1
+    assert runtime.scheduler.reserved_engine("prefill", 2) is None
+    assert 2 not in runtime.terminating_request_ids
+    for engine in ranks:
+        engine._reset_pending_kv_imports()
+        engine._notify_kv_read_done.assert_called_once_with(2)
+        engine._notify_request_aborted.assert_called_once_with(2, source_safe=True)
+        assert not engine._handoff_completion_notifications
+        assert not engine._retained_failed_kv_imports
+        assert engine.pending_kv_import_count == 0
+        assert engine.context.kv_block_allocator.get_total_used() == 0
+    _drain_loop(handoff_loop)
+
+
+def test_reset_preserves_pending_queue_after_report_error(handoff_loop):
+    ranks = _handoff_ranks(handoff_loop, blocks=2)
+    coordinator, engine = ranks
+    tracker = coordinator._handoff_completion_tracker
+    peer = engine._handoff_completion_tracker
+    allocator = engine.context.kv_block_allocator
+    first, second = allocator.allocate_memory_blocks(2).tolist()
+    safe = _pending_import(engine, 1, first, 101)
+    unsafe = _pending_import(engine, 2, second, 102)
+    unsafe.destinations_safe = False
+    engine._pending_kv_imports.extend([safe, unsafe])
+
+    tracker.report(1, True, True)
+    with mock.patch.object(peer, "report", side_effect=zmq.Again) as report:
+        engine._report_completed_kv_imports()
+        assert not safe.terminal_state_reported and safe.reported_source_safe is None
+        assert not unsafe.terminal_state_reported and unsafe.reported_source_safe is None
+        _broadcast_completion(ranks, 1, failed=True, source_safe=False)
+        with pytest.raises(RuntimeError, match="may still access cache storage"):
+            engine._reset_pending_kv_imports()
+        assert report.call_args_list == [mock.call(1, False, True), mock.call(2, False, False)]
+
+    assert list(engine._pending_kv_imports) == [safe, unsafe]
+    assert safe.local_blocks == [first] and allocator.get_total_used() == 2
+    assert not safe.future.done() and not unsafe.future.done()
+    assert engine._handoff_completion_notifications == {1: (True, False)}
+    engine._admit_pending_kv_imports()
+    assert engine._quarantined_kv_imports == [safe]
+    with mock.patch.object(peer, "report", side_effect=[zmq.Again()]) as report:
+        engine._poll_quarantined_kv_imports()
+        report.assert_called_once_with(1, True, True)
+    assert not engine._quarantined_kv_imports and engine._retained_failed_kv_imports == {1: safe}
+    assert safe.terminal_state_reported and safe.reported_source_safe is True
+    assert engine._pending_deferred_reports == {1: True}
+    assert safe.local_blocks == [first] and allocator.get_total_used() == 2
+    engine._flush_deferred_reports()
+    assert not engine._pending_deferred_reports
+    peer.report.assert_called_once_with(1, True, True)
+    with pytest.raises(RuntimeError, match="model-parallel peer"):
+        safe.future.result()
+    engine._notify_request_error.assert_called_once_with(
+        1, safe.future.exception(), source_safe=False
+    )
+    assert safe.local_blocks == [first]
+    assert engine._retained_failed_kv_imports == {1: safe}
+    assert list(engine._pending_kv_imports) == [unsafe]
+    assert allocator.get_total_used() == 2
+    _broadcast_completion(ranks, 1, failed=True, source_safe=True)
+    assert not safe.local_blocks
+    assert allocator.get_total_used() == 1
+
+    # A safety upgrade must preserve this rank's original successful result.
+    tracker.report(2, True, True)
+    engine._report_completed_kv_imports()
+    assert unsafe.reported_failed is False and unsafe.reported_source_safe is False
+    _broadcast_completion(ranks, 2, failed=True, source_safe=False)
+    unsafe.destinations_safe = True
+    with pytest.raises(RuntimeError, match="model-parallel KV handoffs remain active"):
+        engine._reset_pending_kv_imports()
+    peer.report.assert_called_with(2, False, False)
+    assert not unsafe.future.done()
+    engine._admit_pending_kv_imports()
+    peer.report.assert_called_with(2, False, True)
+    with pytest.raises(RuntimeError, match="model-parallel peer"):
+        unsafe.future.result()
+    engine._notify_request_error.assert_called_with(2, unsafe.future.exception(), source_safe=False)
+    assert unsafe.local_blocks == [second]
+    assert engine._retained_failed_kv_imports == {2: unsafe}
+    _broadcast_completion(ranks, 2, failed=True, source_safe=True)
+    engine._reset_pending_kv_imports()
+    assert not unsafe.local_blocks and allocator.get_total_used() == 0
+    assert engine.pending_kv_import_count == 0
+    assert not engine._handoff_completion_notifications
+    assert engine._notify_kv_read_done.call_args_list == [mock.call(1), mock.call(2)]
+    assert engine._notify_request_aborted.call_args_list == [
+        mock.call(1, source_safe=True),
+        mock.call(2, source_safe=True),
+    ]
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["unsafe-import", "pinned-prefill"])
+def test_failed_reset_preserves_retained_pull_and_aborted_deferred_handoff(handoff_loop, pinned):
+    engine = _HandoffHarness(handoff_loop)
+    engine._handoff_completion_tracker = _completion_tracker()
+    allocator = engine.context.kv_block_allocator
+    retained_block, other_block = allocator.allocate_memory_blocks(2).tolist()
+    retained = _pending_import(engine, 1, retained_block, 101)
+    engine._failed_handoff_requests.add(1)
+    engine._retain_failed_kv_import(retained)
+    allocator.capacity_available = False
+    queued = _submit_pull(engine, 2)
+    _drain_loop(handoff_loop)
+    assert engine.abort_kv_handoff(2)
+    deferred = engine._aborted_deferred_kv_handoffs[2]
+    waiting = _submit_pull(engine, 4)
+    if pinned:
+        engine._pinned_handoff_blocks[3] = [other_block]
+        reason = "handoff state remains pinned"
+    else:
+        unsafe = _pending_import(engine, 3, other_block, 103)
+        unsafe.handle = mock.Mock(storage_safe=False)
+        unsafe.handle.wait.side_effect = TimeoutError
+        engine._quarantine_kv_import(unsafe)
+        reason = "may still access cache storage"
+
+    with pytest.raises(RuntimeError, match=reason):
+        engine._reset_pending_kv_imports()
+
+    assert engine._aborted_deferred_kv_handoffs == {2: deferred}
+    assert not queued.done()
+    assert not waiting.done()
+    assert engine._retained_failed_kv_imports == {1: retained}
+    assert engine._failed_handoff_requests == {1}
+    assert allocator.releases == []
+
+    if pinned:
+        engine.release_handoff_blocks(3)
+    else:
+        unsafe.handle.storage_safe = True
+    with pytest.raises(RuntimeError, match="model-parallel KV handoffs remain active"):
+        engine._reset_pending_kv_imports()
+    assert engine._aborted_deferred_kv_handoffs == {2: deferred}
+    assert not queued.done()
+    assert not waiting.done()
+    assert engine._retained_failed_kv_imports == {1: retained}
+    assert engine._failed_handoff_requests == {1}
+    if not pinned:
+        unsafe.handle.wait.assert_not_called()
+        assert engine._quarantined_kv_imports == [unsafe]
+        assert allocator.releases == []
+        engine._poll_quarantined_kv_imports()
+    assert allocator.releases == [[other_block]]
+
+    engine._record_handoff_completion_notification(1, failed=True, source_safe=True)
+    engine._record_handoff_completion_notification(2, failed=False, source_safe=True)
+    assert engine.abort_kv_handoff(4)
+    engine._record_handoff_completion_notification(4, failed=False, source_safe=True)
+    engine._admit_pending_kv_imports()
+    engine._reset_pending_kv_imports()
+
+    assert queued.cancelled()
+    assert waiting.cancelled()
+    assert engine.pending_kv_import_count == 0
+    assert not engine._handoff_completion_notifications
+    assert not engine._aborted_deferred_kv_handoffs
+    assert not engine._retained_failed_kv_imports and not engine._failed_handoff_requests
+    assert not engine._quarantined_kv_imports and not engine._pinned_handoff_blocks
+    assert sorted(allocator.releases) == [[retained_block], [other_block]]
+    _drain_loop(handoff_loop)
+
+
+@pytest.mark.parametrize("peer_failed", [False, True])
+def test_reset_waits_for_retained_pull_and_aborted_deferred_handoff(handoff_loop, peer_failed):
+    ranks = _handoff_ranks(handoff_loop, hybrid=True)
+    engine, peer = ranks
+    runtime, sent = _reserve_handoff(engine, 2)
+    active = _submit_pull(engine, 1)
+    queued = _submit_pull(engine, 2)
+    pending = engine._pending_kv_imports[0]
+    pending.local_error = RuntimeError("pull failed")
+    for handle in engine._pending_transfer_handles(pending):
+        handle.storage_safe = True
+    engine._poll_pending_kv_imports()
+    _broadcast_completion(ranks, 1, failed=True, source_safe=False)
+    engine._admit_pending_kv_imports()
+    assert active.exception() is pending.local_error
+    runtime.abort_request(2)
+    assert engine.abort_kv_handoff(2)
+    assert not queued.done() and 1 in engine._retained_failed_kv_imports
+
+    with pytest.raises(RuntimeError, match="model-parallel KV handoffs remain active"):
+        engine._reset_pending_kv_imports()
+    assert not queued.done() and engine.pending_kv_import_count == 2
+    assert engine.context.kv_block_allocator.get_total_used() == 1
+    assert not engine.context.mamba_metadata.freed
+    peer._handoff_completion_tracker.report(1, True, True)
+    _broadcast_completion(ranks, 1, failed=True, source_safe=True)
+    with pytest.raises(RuntimeError, match="model-parallel KV handoffs remain active"):
+        engine._reset_pending_kv_imports()
+    assert engine.pending_kv_import_count == 1 and not queued.done()
+    assert runtime.scheduler.reserved_engine("prefill", 2) == b"prefill"
+    assert 2 in runtime.terminating_request_ids
+    peer._handoff_completion_tracker.report(2, peer_failed, True)
+    _broadcast_completion(ranks, 2, failed=peer_failed, source_safe=True)
+    with pytest.raises(RuntimeError, match="model-parallel KV handoffs remain active"):
+        engine._reset_pending_kv_imports()
+    assert not queued.done() and engine.has_admittable_kv_import
+    engine._admit_pending_kv_imports()
+    engine._reset_pending_kv_imports()
+
+    assert queued.cancelled() and engine.pending_kv_import_count == 0
+    assert not engine._handoff_completion_notifications
+    assert not engine._aborted_deferred_kv_handoffs
+    assert not engine._retained_failed_kv_imports and not engine._failed_handoff_requests
+    assert engine.context.kv_block_allocator.get_total_used() == 0
+    assert engine.context.mamba_metadata.freed == [20]
+    assert engine.context.mamba_metadata.mamba_state_free_slot_count == 1
+    assert engine._notify_kv_read_done.call_args_list == (
+        [mock.call(1), mock.call(2)] if peer_failed else [mock.call(1)]
+    )
+    assert sent.count((b"prefill", [Headers.RELEASE_KV.value, 2])) == 1
+    assert 2 not in runtime.terminating_request_ids
+    _drain_loop(handoff_loop)
+
+
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_failed_pull_settles_between_report_and_admission(handoff_loop, world_size):
+    ranks = _handoff_ranks(handoff_loop, world_size=world_size)
+    engine = ranks[0]
+    future = _submit_pull(engine, 1)
+    pending = engine._pending_kv_imports[0]
+    pending.local_error = RuntimeError("pull failed")
+    engine._report_completed_kv_imports()
+    if world_size == 2:
+        engine._handoff_completion_tracker._record(1, rank=1, failed=False, source_safe=True)
+        _broadcast_completion(ranks, 1, failed=True, source_safe=False)
+
+    pending.handle.storage_safe = True
+    engine._admit_pending_kv_imports()
+
+    assert future.exception() is pending.local_error
+    assert not engine._quarantined_kv_imports
+    if world_size == 2:
+        assert engine._handoff_completion_tracker.report.call_args_list == [
+            mock.call(1, True, False),
+            mock.call(1, True, True),
+        ]
+        assert engine.context.kv_block_allocator.get_allocatable_count() == 0
+        _broadcast_completion(ranks, 1, failed=True, source_safe=True)
+    assert engine.context.kv_block_allocator.get_allocatable_count() == 1
+    assert not engine._failed_handoff_requests and not engine._retained_failed_kv_imports
+    engine._notify_request_error.assert_called_once_with(1, pending.local_error, source_safe=False)
+    engine._notify_kv_read_done.assert_called_once_with(1)
+    engine._notify_request_aborted.assert_called_once_with(1, source_safe=True)
+    _drain_loop(handoff_loop)
+
+
+def test_unsafe_push_failure_preserves_other_pending_imports(handoff_loop):
+    engine = _handoff_ranks(handoff_loop, blocks=2)[0]
+    engine._kv_transfer_agent.is_push = True
+    first, second = engine.context.kv_block_allocator.allocate_memory_blocks(2).tolist()
+    undecided = _pending_import(engine, 1, first, 101)
+    failed = _pending_import(engine, 2, second, 102)
+    failed.terminal_state_reported = True
+    failed.reported_source_safe = False
+    engine._pending_kv_imports.extend([undecided, failed])
+    engine._record_handoff_completion_notification(2, failed=True, source_safe=False)
+
+    with mock.patch.object(engine, "_notify_request_error", side_effect=[zmq.Again()]):
+        with pytest.raises(RuntimeError, match="NCCL handoff failed"):
+            engine._admit_pending_kv_imports()
+    assert list(engine._pending_kv_imports) == [undecided]
+    assert not engine._handoff_completion_notifications
+    assert failed.reported_source_safe is True and failed.future.exception() is failed.local_error
+    assert engine._retained_failed_kv_imports == {
+        2: failed
+    } and engine._failed_handoff_requests == {2}
+    assert list(engine._pending_coordinator_notifications) == [
+        ("_notify_request_error", (2, failed.local_error), {"source_safe": False})
+    ]
+
+    engine._flush_coordinator_notifications()
+    engine._notify_request_error.assert_called_once_with(2, failed.local_error, source_safe=False)
+    engine._handoff_completion_tracker.report.assert_called_once_with(2, True, True)
+    assert failed.future.exception() is failed.local_error
+    assert engine._retained_failed_kv_imports == {2: failed}
+    assert list(engine._pending_kv_imports) == [undecided]
 
 
 @pytest.mark.parametrize("late_failed", [False, True])

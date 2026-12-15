@@ -958,12 +958,13 @@ class CoordinatorMixin:
             elif header == Headers.KV_HANDOFF_COMPLETE:
                 # Older peers omit source_safe; keep source storage pinned in that case.
                 source_safe = bool(data[3]) if len(data) > 3 else False
+                # Persist the whole broadcast before polling sends any acknowledgements.
                 self._record_handoff_completion_notification(
-                    int(data[1]), bool(data[2]), source_safe
+                    int(data[1]), bool(data[2]), source_safe, flush_notifications=False
                 )
             elif header == Headers.ABORT_REQUEST:
                 request_id = int(data[1])
-                if self.abort_kv_handoff(request_id):
+                if self.abort_kv_handoff(request_id, flush_notifications=False):
                     continue
                 entry = self.requests.get(request_id)
                 if entry is not None:
